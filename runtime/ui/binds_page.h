@@ -10,6 +10,8 @@ extern "C" {
 // cell and pressing the new one, and the reset of them all. binds_after_page, after opt_end: the window that waits for
 // the press.
 void binds_rows(float scale);
+// The same rows for the gameplay actions (input_actions.h): the common ones, then a group for each situation.
+void binds_gameplay_rows(void);
 void binds_after_page(void);
 // A cell waits for a press (or its press is still reaching the menu): B, Esc, L / R and the tab keys stay on the page.
 bool binds_modal(void);

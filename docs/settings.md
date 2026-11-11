@@ -394,3 +394,17 @@ These names are code patch sets built into the generated game code (`recomp/patc
 | `patch_scene` (default `0`) | Patch set that makes the game use the configured scene render size. | The resolution code switches this set from the render size setting; a manual value is replaced. | Unknown |
 | `report_guard` (default `1`) | Patch set on 1.4.3 only: in the model scene's report loop (main+0xa22d8, main+0xa2310) an object whose report handle is negative or whose row index is 0x8000 or more gets coverage 0 for that frame and its handle reset, the path the game takes after every read, instead of reading past the report rows. On valid rows the game's code runs unchanged. | `0` runs the game's code as shipped: a bad row index reads far past the rows and crashes, the class Weeping of the Empire met while using Ultrahand and aiming. | Risky |
 | `shutter_fix` (default `1`) | Patch set on 1.4.3 only (set `shutter`, main+0x25e55d0): the speed the AI node QueryBlackboardGetF32FromActorForOunce returns is scaled by 1 + 0.065 x (1 - frame ratio)^2 when the actor's shouldUseOunceSpeed flag is set, which only the two launchers of Tenbez Shrine (Dungeon034) set (#1215). Every other actor gets its value unchanged; 1.0 at 30 fps and below. | `0` runs the game's code: above about 45 fps the ball leaves the launcher too slowly and stays on the rim of the other launcher or falls into the pit. Measured: on dev at 60 fps the ball stuck from the first shots; with the set at 60 and 120 fps it went back and forth as at 30. | Safe |
+
+## Independent controls
+
+The Controls tab writes these; see [controls.md](controls.md), "Independent gameplay bindings".
+
+| Setting | What it does | Effect of changing it | Safety |
+| --- | --- | --- | --- |
+| `action_sprint` | Shared Sprint binding using key/pad entries. | Changes Sprint in both modes. | Safe |
+| `action_crouch` | Shared Crouch binding using key/pad entries. | Changes Crouch in both modes. | Safe |
+| `action_attack` | Shared Attack binding using key/pad entries. | Changes Attack in both modes. | Safe |
+| `action_bow` | Shared bow aiming binding using key/pad entries. | Changes bow aiming in both modes. | Safe |
+| `action_throw` | Shared Throw binding using key/pad entries. | Changes Throw; Advanced may separately override Dive or rotation. | Safe |
+| `action_guard` | Shared shield/target binding using key/pad entries. | Standard groups shield and targeting; Advanced adds separate targeting. | Safe |
+| `action_advanced_initialized` (default `0`) | Internal marker set after initializing specific Advanced bindings. | Leave it to the Controls UI to preserve existing bindings. | Caution |

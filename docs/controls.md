@@ -178,6 +178,54 @@ The corresponding 1.1.0 update is main+0xcdb628, with its site at main+0xcdb6cc 
 its field offsets are the same. The component-count observation above is from 1.4.3; 1.1.0 world-camera selection
 still needs gameplay acceptance. See [the 1.1.0 proof and tests](patches-v110.md#free-camera).
 
+## Independent gameplay bindings (experimental)
+
+On the verified game 1.4.3 executable, the game's actions can be bound one by one instead of through the Switch buttons
+they share: pick up an item and jump on one key, or raise the shield without locking on. Turn on *Independent gameplay
+bindings* under *Gameplay actions* on the **Controls** tab (F1 or Esc; `gameplay_actions = 1`). It is off by default, and
+its rows appear once it is on, with the same two key cells and controller cell as the button rows.
+
+| *Independent button mode* | Binding behavior |
+|---|---|
+| Standard (default) | Related actions share a binding: Jump on foot, Climb jump and Swim dash are the *Jump* row. |
+| Advanced | Adds rows for specific actions, among them Climb jump, Swim dash, Deploy paraglider, Close paraglider, Mounted jump, Spur mount, Dismount, Soothe mount, Ultrahand Grab and Attach, Scope Place pin, and Lock on apart from Raise shield. |
+
+Movement, looking, the bow and the other common controls have one binding for every situation in both modes: changing
+*Move forward* applies while walking, climbing and swimming. The first switch to Advanced copies the specific actions
+from the common ones; back in Standard they are hidden and keep their values. The game's menus and dialogue have rows
+of their own in both modes, which start from the button bindings. The menu rows cover all of the game's menus together.
+
+**Jump and Interact on one key or button:** while the game shows an interaction prompt the press interacts, without one
+it jumps. A press keeps its meaning until it is released, so holding the button while an item is picked up does not turn
+into a jump. In ability and menu states such a shared button is Confirm. *Raise shield* and *Lock on* may share an input
+in Advanced too, and then both apply. Any other conflict moves the key, or swaps the controller buttons, as on the button
+rows; a conflict with a common control changes that control everywhere.
+
+- **Scope (open / close)** is a common binding, C and the right stick's click by default; the left stick's click is
+  Crouch. The game's own limits on the scope still apply. *Place pin* in Advanced is separate from it.
+- Release the buttons after changing a setting. Held movement, camera, bow, targeting and sprint carry on when the
+  situation changes; the ability and item wheels keep the button that opened them until it is released.
+- `toggle_zl` latches *Shield / target* in Standard. In Advanced on foot, with the bow and in the air it latches *Lock
+  on* only, and *Raise shield* stays a hold.
+- The menu, overlay and free camera combos, the quick save and walk keys, the map and dialogue clicks and the Gameplay
+  Tweaks keys keep working as they do without it, on the buttons of the `bind_` lines. The pad's sticks and the mouse
+  are unchanged.
+- The game's prompts still show the original controller buttons.
+- *Reset all buttons*, and *Reset* for the tab or for everything, clear these bindings too.
+
+Setup checks the adapter against the player's own executable. Another game version, a modified executable or a mod whose
+code changes one of the functions it needs leaves the normal controls, with the switch greyed out. In a situation the
+adapter does not recognize, the normal button bindings apply; steering-stick vehicles are one. The powers, the scope,
+shield surfing, construct riding and sleds run the game's own button logic on the common controls plus the rows listed
+for them.
+
+Everything is saved in `totk.ini`: `action_mode = standard|advanced`, `action_<name>` for the common bindings, and names
+such as `action_climb_jump`, `action_swim_jump`, `action_riding_sprint` and `action_ultrahand_hold_interact` for the
+specific ones, for example `action_scope = key:f2,pad:default`. Entries use the names of the `bind_` lines;
+`pad:default` follows the pad layout and `pad:none` leaves the controller cell empty. A line that tries to give a common
+control its own binding in one situation, such as `action_climb_move_up`, is ignored. `action_camera`, an earlier name of
+`action_scope`, is still read while `action_scope` is not set.
+
 ## Mouse camera
 
 `mouse_mode = direct` (the default) turns the camera by the raw mouse motion on games 1.1.0, 1.1.1, 1.2.1 and 1.4.3, through hooks in the game's camera code (`runtime/mouse_direct.c`, the `mouse_direct` sites of `recomp/patches-v110.txt`, `recomp/patches-v121.txt` and `recomp/patches-v143.txt`). None of them changes a step of the gamepad alone. The free-orbit camera receives raw-count

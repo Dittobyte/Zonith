@@ -821,6 +821,20 @@
 # bind_B = pad:east, key:lshift
 # bind_X = pad:west, key:space
 # bind_Y = pad:north, key:mouse_l
+# Independent gameplay bindings (experimental, game 1.4.3): 1 binds the game's actions one by one, so that for example
+# picking up an item and jumping can share a button. Where the game's state is not recognized the bind_ lines apply. The
+# Controls tab writes these lines (docs/controls.md, "Independent gameplay bindings"). Changes while the game runs.
+# gameplay_actions = 0
+# standard: related actions share a binding. advanced: also separate lines for specific actions (action_climb_jump).
+# action_mode = standard
+# One line per action, entries as in the bind_ lines; pad:default follows pad_layout.
+# action_jump = key:space,pad:default
+# action_interact = key:e,pad:default
+# action_scope = key:c,pad:default
+# action_cancel = key:backspace,pad:none
+# action_climb_jump = key:space,pad:default
+# action_swim_jump = key:space,pad:default
+# action_dialogue_interact = key:e,pad:default
 
 [mods]
 # Folder with the player's mods, one subfolder per mod (<name>/romfs, <name>/exefs, <name>/cheats). Default: mods next

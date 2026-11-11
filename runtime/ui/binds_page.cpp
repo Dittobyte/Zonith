@@ -13,6 +13,7 @@ extern "C" {
 #include "cfg.h"
 #include "input.h"
 #include "input_map.h"
+#include "input_actions.h"
 #include "platform/platform.h"
 #include "ui_text.h"
 // host.h pulls in cpu.h, which is C only: the one function needed from it, as declared there.
@@ -35,25 +36,31 @@ static const int kButtons[] = {B_A, B_B, B_X, B_Y, B_L, B_R, B_ZL, B_ZR, B_STICK
 static const int kMove[] = {B_SL_UP, B_SL_DOWN, B_SL_LEFT, B_SL_RIGHT};
 static const int kCamera[] = {B_SR_UP, B_SR_DOWN, B_SR_LEFT, B_SR_RIGHT};
 
-// A key setting's row (binds_key_row / binds_keys_row) waits as one of these actions.
-enum { ACTION_SETTING = ACTION_COUNT, ACTION_SETTING_LIST = ACTION_COUNT + 1 };
+// A key setting's row (binds_key_row / binds_keys_row) waits as one of the ACTION_SETTING actions, with the setting and
+// its label beside it. The rows of the gameplay actions (input_actions.h) are the actions from ACTION_GAMEPLAY on, in
+// the binding set g_edit_context (INPUT_ACTIONS_STANDARD or an IC_*) while the page draws them.
+enum { ACTION_SETTING = ACTION_COUNT, ACTION_SETTING_LIST, ACTION_GAMEPLAY };
 enum { SETTING_KEYS_MAX = 8 };
+static int g_edit_context = INPUT_ACTIONS_STANDARD;
 static struct {
     int action = -1, cell;   // the cell waiting for a press (0, 1 keys, 2 the controller); action -1 none
+    int context = INPUT_ACTIONS_STANDARD;   // the binding set of a gameplay action
     bool reset;              // the next capture poll takes what is held as the start
     uint64_t start, done;    // plat_now_ns of the start and of the press, timeout or Esc (0 still waiting)
     const char *setting;     // ACTION_SETTING: the TOTK_ name the key goes to
     UiTextId label;          // and its row's label
 } g_cap;
 static char g_note[160];     // what the last change took or swapped, after its row's description
-static int g_note_action = -1;
+static int g_note_action = -1, g_note_context = INPUT_ACTIONS_STANDARD;
 static uint64_t g_note_until;
 
-static const char *action_label(int a) {
+static const char *action_label(int a, int context) {
+    if (a >= ACTION_GAMEPLAY) return input_actions_context_action(context, a - ACTION_GAMEPLAY);
     return a >= ACTION_SETTING ? menu_text(g_cap.label) : menu_text((UiTextId)(UI_BIND_A + a));
 }
 
 static UiTextId action_desc(int a) {
+    if (a >= ACTION_GAMEPLAY) return UI_BINDS_HELP;
     if (a <= B_MINUS) return (UiTextId)(UI_BIND_DESC_A + a);
     if (a <= B_DOWN) return UI_BIND_DESC_DPAD;
     if (a == B_SHAKE) return UI_BIND_DESC_SHAKE;
@@ -151,25 +158,37 @@ static void write_lines(const InputMap *m) {
     opt_save_soon();
 }
 
-static void set_note(int action, UiTextId fmt, const char *a, const char *b) {
+static void set_note(int action, int context, UiTextId fmt, const char *a, const char *b) {
     snprintf(g_note, sizeof g_note, menu_text(fmt), a, b);
     g_note_action = action;
+    g_note_context = context;
     g_note_until = plat_now_ns() + 5000000000ull;
 }
 
-// cell 0, 1: a key (KEY_NONE clears it); 2: a gamepad button (PAD_NONE clears it).
-static void change(int action, int cell, int id) {
+// cell 0, 1: a key (KEY_NONE clears it); 2: a gamepad button (PAD_NONE clears it). context: a gameplay action's set.
+static void change(int action, int context, int cell, int id) {
     InputMap m;
-    input_map_snapshot(&m);
+    const bool gameplay = action >= ACTION_GAMEPLAY;
+    const int first = gameplay ? ACTION_GAMEPLAY : 0, index = action - first;
+    if (gameplay) input_actions_map_for(context, &m);
+    else input_map_snapshot(&m);
     char buf[48];
     if (cell < 2) {
-        int lost = input_map_set_key(&m, action, cell, id);
-        if (lost >= 0) set_note(action, UI_BINDS_TAKEN, key_label(id, buf, sizeof buf), action_label(lost));
+        int lost = gameplay ? input_actions_set_key(&m, index, cell, id) : input_map_set_key(&m, index, cell, id);
+        if (lost >= 0)
+            set_note(action, context, UI_BINDS_TAKEN, key_label(id, buf, sizeof buf), action_label(first + lost, context));
     } else {
-        int other = input_map_set_pad(&m, action, shown_layout(), id);
-        if (other >= 0) set_note(action, UI_BINDS_SWAPPED, action_label(action), action_label(other));
+        int other = gameplay ? input_actions_set_pad(&m, index, shown_layout(), id)
+                             : input_map_set_pad(&m, index, shown_layout(), id);
+        if (other >= 0)
+            set_note(action, context, UI_BINDS_SWAPPED, action_label(action, context), action_label(first + other, context));
     }
-    write_lines(&m);
+    if (gameplay) {
+        input_actions_save_for(context, &m);
+        opt_save_soon();
+    } else {
+        write_lines(&m);
+    }
 }
 
 void binds_setting_keys(char names[ACTION_COUNT][BINDS_KEY_LEN], const char *keys[ACTION_COUNT]) {
@@ -184,34 +203,50 @@ static void reset_binds(void) {
     const char *keys[ACTION_COUNT];
     binds_setting_keys(names, keys);
     int n = cfg_reset(keys, ACTION_COUNT);
+    input_actions_reset();
     opt_save_soon();
     g_note_action = -1;
     rt_log("menu: reset %d button bindings", n);
 }
 
+// The setting of an action's row, without TOTK_: BIND_A, ACTION_JUMP, ACTION_CLIMB_JUMP.
+static void action_key(int a, int context, char *out, size_t n) {
+    if (a >= ACTION_GAMEPLAY) {
+        char var[80];
+        input_actions_config_key(context, a - ACTION_GAMEPLAY, var, sizeof var);
+        snprintf(out, n, "%s", var + 5);
+    } else {
+        snprintf(out, n, "BIND_%s", input_action_name(a));
+    }
+}
+
 static void row_action(int a, const InputMap &m, int layout) {
+    const bool gameplay = a >= ACTION_GAMEPLAY, stick = !gameplay && a >= B_SL_LEFT;
+    const int index = gameplay ? a - ACTION_GAMEPLAY : a;
     uint8_t k[INPUT_BINDING_MAX], p[INPUT_PAD_BINDING_MAX];
-    int nk = input_map_keys_of(&m, a, k, INPUT_BINDING_MAX);
-    int np = a < B_SL_LEFT ? input_map_pads_of(&m, a, layout, p, INPUT_PAD_BINDING_MAX) : 0;
+    int nk = input_map_keys_of(&m, index, k, INPUT_BINDING_MAX);
+    int np = stick ? 0 : input_map_pads_of(&m, index, layout, p, INPUT_PAD_BINDING_MAX);
     char b0[48], b1[48];
     const char *cells[3] = {nk > 0 ? key_label(k[0], b0, sizeof b0) : "", nk > 1 ? key_label(k[1], b1, sizeof b1) : "",
-                            a >= B_SL_LEFT ? menu_text(a <= B_SL_DOWN ? UI_PAD_LSTICK : UI_PAD_RSTICK)
-                            : np           ? pad_label(p[0])
-                                           : ""};
-    const bool enabled[3] = {true, true, a < B_SL_LEFT};   // the sticks stay sticks (and the shake is the right stick's)
-    char key[32];
-    snprintf(key, sizeof key, "BIND_%s", input_action_name(a));
-    const char *note = g_note_action == a && plat_now_ns() < g_note_until ? g_note : nullptr;
-    int r = opt_bind_row(key, action_label(a), action_desc(a), cells, enabled, note);
+                            stick ? menu_text(a <= B_SL_DOWN ? UI_PAD_LSTICK : UI_PAD_RSTICK)
+                            : np  ? pad_label(p[0])
+                                  : ""};
+    char key[80];
+    action_key(a, g_edit_context, key, sizeof key);
+    const bool enabled[3] = {true, true, !stick};   // the sticks stay sticks (and the shake is the right stick's)
+    const char *note = g_note_action == a && g_note_context == g_edit_context && plat_now_ns() < g_note_until ? g_note
+                                                                                                              : nullptr;
+    int r = opt_bind_row(key, action_label(a, g_edit_context), action_desc(a), cells, enabled, note);
     if (g_cap.action >= 0 || r < 0) return;
     if (r < 3) {
         __atomic_store_n(&g_cap.action, a, __ATOMIC_RELEASE);
         g_cap.cell = r;
+        g_cap.context = g_edit_context;
         g_cap.reset = true;
         g_cap.start = plat_now_ns();
         g_cap.done = 0;
     } else {
-        change(a, r - 10, 0);   // KEY_NONE / PAD_NONE
+        change(a, g_edit_context, r - 10, 0);   // KEY_NONE / PAD_NONE
     }
 }
 
@@ -292,8 +327,8 @@ static void capture_window(void) {
             rt_log("menu: %s = %s", g_cap.setting + 5, input_key_name(id));
         } else if (got == INPUT_CAPTURE_KEY && g_cap.action == ACTION_SETTING_LIST) {
             set_key_list_slot(g_cap.setting, g_cap.cell, id);
-        } else if (got == INPUT_CAPTURE_KEY && !pad_cell) change(g_cap.action, g_cap.cell, id);
-        if (got == INPUT_CAPTURE_PAD && pad_cell) change(g_cap.action, g_cap.cell, id);
+        } else if (got == INPUT_CAPTURE_KEY && !pad_cell) change(g_cap.action, g_cap.context, g_cap.cell, id);
+        if (got == INPUT_CAPTURE_PAD && pad_cell) change(g_cap.action, g_cap.context, g_cap.cell, id);
         if (got != INPUT_CAPTURE_NONE && !(got == INPUT_CAPTURE_KEY && pad_cell)) g_cap.done = now;
         if (now - g_cap.start > CAPTURE_SECONDS * 1000000000ull) g_cap.done = now;
     }
@@ -301,16 +336,18 @@ static void capture_window(void) {
     if (ImGui::BeginPopupModal("##bind_capture", nullptr,
                                ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize)) {
         char t[256];
-        snprintf(t, sizeof t, menu_text(pad_cell ? UI_BINDS_PRESS_PAD : UI_BINDS_PRESS_KEY), action_label(g_cap.action));
+        snprintf(t, sizeof t, menu_text(pad_cell ? UI_BINDS_PRESS_PAD : UI_BINDS_PRESS_KEY), action_label(g_cap.action, g_cap.context));
         ImGui::TextUnformatted(t);
         int left = CAPTURE_SECONDS - (int)((now - g_cap.start) / 1000000000ull);
         snprintf(t, sizeof t, menu_text(UI_BINDS_CANCEL_HINT), left < 1 ? 1 : left);
         ImGui::TextDisabled("%s", t);
         if (g_cap.done && now - g_cap.done > kDoneNs) {
             ImGui::CloseCurrentPopup();
-            char id[48];
-            if (g_cap.action >= ACTION_SETTING) snprintf(id, sizeof id, "%s#%d", g_cap.setting + 5, g_cap.cell);
-            else snprintf(id, sizeof id, "BIND_%s#%d", input_action_name(g_cap.action), g_cap.cell);
+            char key[80], id[96];
+            if (g_cap.action == ACTION_SETTING || g_cap.action == ACTION_SETTING_LIST)
+                snprintf(key, sizeof key, "%s", g_cap.setting + 5);
+            else action_key(g_cap.action, g_cap.context, key, sizeof key);
+            snprintf(id, sizeof id, "%s#%d", key, g_cap.cell);
             opt_focus_key(id);   // back on the cell it came from
             __atomic_store_n(&g_cap.action, -1, __ATOMIC_RELEASE);
         }
@@ -363,6 +400,35 @@ void binds_keys_row(const char *setting, UiTextId label, UiTextId desc, const ch
 }
 
 static bool g_reset_asked;   // the reset row was chosen this frame (acted on after the page)
+
+static void gameplay_set_rows(int context, bool advanced, int layout) {
+    InputMap m;
+    input_actions_map_for(context, &m);
+    g_edit_context = context;
+    opt_bind_header(UI_BINDS_COL_KEY1, UI_BINDS_COL_KEY2, UI_BINDS_COL_PAD);
+    for (int a = 0; a < IA_COUNT; a++) {
+        if (a == IA_LOCKON && !advanced) continue;   // Standard: part of Shield / target
+        if (context == INPUT_ACTIONS_STANDARD || input_actions_binding_context(context, a) == context)
+            row_action(ACTION_GAMEPLAY + a, m, layout);
+    }
+    g_edit_context = INPUT_ACTIONS_STANDARD;
+}
+
+void binds_gameplay_rows(void) {
+    const int layout = shown_layout();
+    const bool advanced = input_actions_advanced() != 0;
+    opt_text(UI_ACTION_SHARING_HINT);
+    opt_text(UI_ACTION_COMMON_HINT);
+    gameplay_set_rows(INPUT_ACTIONS_STANDARD, advanced, layout);
+    // The game's menus and dialogue have their own bindings in both modes, the other situations in Advanced
+    for (int c = 0; c < IC_COUNT; c++) {
+        bool any = false;
+        for (int a = 0; a < IA_COUNT; a++) any |= input_actions_binding_context(c, a) == c;
+        if (!any || !(advanced || c == IC_MENU || c == IC_DIALOGUE)) continue;
+        opt_group_text(input_actions_context_label(c));
+        gameplay_set_rows(c, advanced, layout);
+    }
+}
 
 void binds_rows(float scale) {
     InputMap m;

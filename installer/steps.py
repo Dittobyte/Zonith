@@ -1430,7 +1430,8 @@ class Lift(Step):
     def current(self, ctx, record):
         gen = ctx.temp / 'gen'
         stamp = gen / STAMP
-        return ((gen / 'layout.json').is_file() and stamp.is_file() and stamp.read_text().strip() == ctx.keys['lift']
+        return ((gen / 'layout.json').is_file() and (gen / 'input_actions_game_config.h').is_file()
+                and stamp.is_file() and stamp.read_text().strip() == ctx.keys['lift']
                 and not plugins_stale(ctx))
 
     def run(self, ctx):

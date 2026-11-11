@@ -20,7 +20,7 @@
 
 #define PREFIX "TOTK_"
 #define PREFIX_LEN 5
-#define CFG_MAX_KEYS 512
+#define CFG_MAX_KEYS 2048
 
 typedef struct { char *key, *value; int dirty, removed; } CfgEntry;   // key upper-case, without the prefix; value NULL after cfg_reset
 
@@ -42,6 +42,17 @@ static const char *const known[] = {
     "ACHIEVEMENTS",
     "ACH_DEMO",
     "ACH_SOUND",
+    "ACTION_ADVANCED_INITIALIZED",
+    "ACTION_ATTACK",
+    "ACTION_BOW",
+    "ACTION_CANCEL",
+    "ACTION_CROUCH",
+    "ACTION_GUARD",
+    "ACTION_INTERACT",
+    "ACTION_JUMP",
+    "ACTION_MODE",
+    "ACTION_SPRINT",
+    "ACTION_THROW",
     "ADDR_REPORT",
     "ADRENO_DRIVER_WARNING",
     "ADRENO_TERRAIN",
@@ -214,6 +225,7 @@ static const char *const known[] = {
     "FS_ELIDE",
     "FULLSCREEN",
     "FXAA",
+    "GAMEPLAY_ACTIONS",
     "GAMEPLAY_DISTANCE_SENSITIVITY",
     "GAMEPLAY_ITEM_AD",
     "GAMEPLAY_ITEM_SENSITIVITY",
@@ -684,6 +696,9 @@ static const struct { const char *key, *section; } sections[] = {
     {"FREECAM_PAD", "input"},
     {"FREECAM_KEY", "input"},
     {"INPUT_RECORD", "input"},
+    {"GAMEPLAY_ACTIONS", "input"},
+    {"ACTION_MODE", "input"},
+    {"ACTION_ADVANCED_INITIALIZED", "input"},   // the other ACTION_*: section_of
     {"BIND_A", "input"},
     {"BIND_B", "input"},
     {"BIND_X", "input"},
@@ -837,6 +852,10 @@ static const struct { const char *key, *section; } sections[] = {
 #define LIVE 1
 #define RESTART 0
 static const CfgMeta metas[] = {
+    // Controls: independent gameplay bindings (input_actions.c)
+    {"GAMEPLAY_ACTIONS", "0", "0|1", LIVE},
+    {"ACTION_MODE", "standard", "standard|advanced", LIVE},
+    {"ACTION_ADVANCED_INITIALIZED", "0", "0|1", LIVE},   // Advanced's own bindings were copied from Standard's
     // Screen
     {"FULLSCREEN", "0", "0|1", LIVE},
     {"STARTUP_MONITOR", "0", NULL, RESTART},
@@ -1133,6 +1152,7 @@ static const CfgMeta metas[] = {
 static int is_known(const char *key) {
     for (size_t i = 0; i < sizeof known / sizeof *known; i++)
         if (!strcmp(known[i], key)) return 1;
+    if (!strncmp(key, "ACTION_", 7)) return 1;   // input_actions.c: one key per action and situation
     return !strncmp(key, "CHEAT_", 6);   // cheats.c and the cheat patch sets (tools/cheats.py)
 }
 
@@ -1716,6 +1736,7 @@ static void put(Out *o, const char *s, size_t n) {
 static void puts_(Out *o, const char *s) { put(o, s, strlen(s)); }
 
 static const char *section_of(const char *key) {
+    if (!strncmp(key, "ACTION_", 7)) return "input";
     for (size_t i = 0; i < sizeof sections / sizeof *sections; i++)
         if (!strcmp(sections[i].key, key)) return sections[i].section;
     if (!strncmp(key, "CHEAT_", 6)) return "cheats";   // cheats.c: one key per cheat of the cheat file

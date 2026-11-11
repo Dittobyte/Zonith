@@ -25,6 +25,9 @@ setup folder can be deleted after the install and the install folder moved.
 4. Plays `totk.exe` from the install folder. The setup folder and the source NSP or XCI (or NSZ, XCZ) can be deleted,
    and the install folder can be moved: code mods rebuild the game with the build kit inside it.
 
+The lift step also adds the hooks of the optional independent gameplay bindings ([controls.md](controls.md)) when `main` is
+the verified 1.4.3 one and no mod changes the functions they need; otherwise the normal controls stay.
+
 The install folder (`main.c` `portable_paths()` reads this layout; it stays portable):
 
 ```
