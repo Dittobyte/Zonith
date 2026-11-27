@@ -68,6 +68,7 @@ TESTS = {
     'input_binding_roundtrip_test': ('.venv', 'cc', ['--cc', '<cc>', '--out', '<out>'], 'checks the production binding reader and Controls writer'),
     'save_recovery_test':       ('system', 'clang+linux-user', [], 'checks save recovery after a partial deletion'),
     'installer_test':           ('.venv-py314', None, [], ''),
+    'hostcheck_test':           ('.venv-py314', None, [], ''),
     'ncz_test':                 ('.venv-py314', None, [], ''),
     'zstd_ranges_check': ('.venv', 'cc', ['--cc', '<cc>'], 'checks host decoding against protected synthetic memory'),
     'romfs_prompts_test':       ('.venv-py314', None, [], ''),
