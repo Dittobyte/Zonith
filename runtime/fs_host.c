@@ -411,12 +411,16 @@ static int backup_cmp(const void *a, const void *b) {
     return x == y ? strcmp(a, b) : x < y ? -1 : 1;
 }
 
+// An incomplete listing returns NULL: rotation must neither choose a name nor prune from it.
 // A restored archive can contain more than 64 backups. Include every valid name when picking the newest
 // and pruning, regardless of the order the filesystem returns them in.
 typedef char BackupName[48];
 static BackupName *backup_names(int *count) {
     Listing l;
-    list_dir(backup_root, &l);
+    if (list_dir(backup_root, &l)) {
+        listing_free(l.e, l.n);
+        return NULL;
+    }
     BackupName *names = calloc((size_t)l.n + 1, sizeof *names);
     need(names != NULL, "save backup names");
     int n = 0;
@@ -436,6 +440,10 @@ static void rotate_backup(void) {
     if (!exists(old_root)) return;
     int n;
     BackupName *names = backup_names(&n);
+    if (!names) {
+        rt_log("fs: cannot list save-backup; the replaced save stays in save-tx/old for a later retry");
+        return;
+    }
     uint64_t ns = plat_unix_time_ns();
     struct tm t;
     plat_gmtime((int64_t)(ns / 1000000000u), &t);
@@ -454,6 +462,10 @@ static void rotate_backup(void) {
     free(dst);
     free(names);
     names = backup_names(&n);
+    if (!names) {
+        rt_log("fs: cannot list save-backup; no backups pruned");
+        return;
+    }
     for (int i = 0; i + SAVE_BACKUPS < n; i++) {
         char *p = join(backup_root, names[i]);
         remove_tree(p);
@@ -626,9 +638,13 @@ static int restart_ready_sequence(void) {
 }
 
 // Startup: the newest finished commit into ready_root; the older ones, which it supersedes, are deleted.
+// Recovery must see every finished commit before selecting or deleting any of them.
 static void ready_scan(void) {
     Listing l;
-    list_dir(tx_root, &l);
+    if (list_dir(tx_root, &l)) {
+        listing_free(l.e, l.n);
+        rt_fatal("fs: cannot list save-tx; save recovery stopped without changing any commits");
+    }
     *ready_root = 0, ready_seq = 0;
     for (int i = 0; i < l.n; i++)
         if (l.e[i].kind == PLAT_FS_DIR && ready_number(l.e[i].name) > ready_seq) ready_seq = ready_number(l.e[i].name);
