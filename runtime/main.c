@@ -849,6 +849,14 @@ int main(int argc, char **argv) {
         size_t early_n = g_log_early_n < sizeof g_log_early ? g_log_early_n : sizeof g_log_early;
         lw_start(g_log_early, early_n);
     }
+    if (!mode || !strcmp(mode, "--boot") || !strcmp(mode, "--plugin-init")) {
+        // Before playtime, account.uid or save recovery can write the profile. A second startup must not treat a
+        // running game's working copy as an interrupted save. Restart already waited for its previous process above.
+        int busy;
+        if (!plat_profile_lock(cfg.profile, &busy))
+            rt_fatal(busy ? "profile is already in use by another TotK process: %s"
+                          : "cannot lock profile directory: %s", cfg.profile);
+    }
     log_open(!mode);
     if (huge_text)
         rt_log("text: %.0f MiB of code moved to memory asking for 2 MiB pages; the process has %.0f MiB in such pages "
