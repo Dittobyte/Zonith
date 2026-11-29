@@ -246,6 +246,9 @@ int vk_exec_draw_samples(VkExec *ex, const GfxShader *fs, const VkTexImage *img)
 // The recording threads of the chunked replay as this run read TOTK_REPLAY_WORKERS (0 off), -1 before the first
 // submission read it (the settings menu shows it).
 int vk_exec_replay_workers(void);
+// The recording threads TOTK_REPLAY_WORKERS asks for, its unset default (3/8 of the logical processors) resolved; readable
+// before the first submission (nvn_api_cmd.c call_on).
+int vk_exec_replay_workers_wanted(void);
 // vk_exec_draw.c, for the state scan of a chunked replay: the storage ranges the shaders of a draw (dispatch 0) or a
 // dispatch at state s write, as {address, size} into out; their count, or -1 when there are more than max or a stage's
 // shader is not known yet (no context has translated it). Reads uniform blocks through s->upd like a chunk.

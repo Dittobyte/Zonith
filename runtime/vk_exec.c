@@ -1877,21 +1877,26 @@ void vk_exec_contexts(void (*fn)(VkExec *ex)) {
     for (int i = 0; i < nrecs; i++) fn(&recs[i].ex);
 }
 
+int vk_exec_replay_workers_wanted(void) {
+    // Unset: 3/8 of the logical processors, at most 4 (UltraTears 95d375b, kuraeow/ultratears src/gfx/backend_vk.c):
+    // the game keeps 4-6 threads of its own busy, and recording threads past what is left took cores from it and
+    // from each other (8 processors: 3 threads 12.7-13.9 ms a frame, 4 threads 13.4-14.4, 2 threads 14.3-15.0).
+    // Fewer than 2 would gain nothing over the sequential replay. TOTK_REPLAY_WORKERS=0: sequential.
+    const char *w = cfg_get("TOTK_REPLAY_WORKERS");
+    int n;
+    if (w && *w) {
+        n = atoi(w);
+    } else {
+        n = (int)(plat_cpu_count() * 3 / 8);
+        if (n > 4) n = 4;
+        if (n < 2) n = 0;
+    }
+    return n < 0 ? 0 : n;
+}
+
 static int chunked_on(void) {
     if (SC.workers < 0) {
-        // Unset: 3/8 of the logical processors, at most 4 (UltraTears 95d375b, kuraeow/ultratears src/gfx/backend_vk.c):
-        // the game keeps 4-6 threads of its own busy, and recording threads past what is left took cores from it and
-        // from each other (8 processors: 3 threads 12.7-13.9 ms a frame, 4 threads 13.4-14.4, 2 threads 14.3-15.0).
-        // Fewer than 2 would gain nothing over the sequential replay. TOTK_REPLAY_WORKERS=0: sequential.
-        const char *w = cfg_get("TOTK_REPLAY_WORKERS");
-        if (w && *w) {
-            SC.workers = atoi(w);
-        } else {
-            SC.workers = (int)(plat_cpu_count() * 3 / 8);
-            if (SC.workers > 4) SC.workers = 4;
-            if (SC.workers < 2) SC.workers = 0;
-        }
-        if (SC.workers < 0) SC.workers = 0;
+        SC.workers = vk_exec_replay_workers_wanted();
         SC.chunks = cfg_int("TOTK_REPLAY_CHUNKS");
         if (SC.chunks <= 0) SC.chunks = 2 * SC.workers;
         SC.min_draws = cfg_int("TOTK_REPLAY_CHUNK_DRAWS");
