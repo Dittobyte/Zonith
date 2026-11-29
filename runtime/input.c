@@ -4,7 +4,7 @@
 // system's back end (input_wsys.h: input_win.c with Win32, input_sdl.c with SDL), which also owns the cursor capture.
 // Keys and their map: docs/controls.md.
 // The gamepad also rumbles (input_rumble) and, when it has a gyro and an accelerometer, feeds the six-axis sensor from a
-// thread of its own (input_motion_start). Every SDL call on the gamepad is made under `lock`.
+// thread of its own (input_motion_start). Every SDL call on the gamepad is made under `lock`, except the rumble writes (rumble_main).
 #include <math.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -37,6 +37,8 @@ int input_kbm_last(void) { return __atomic_load_n(&g_kbm_last, __ATOMIC_RELAXED)
 int input_gameplay_active(void) { return !g_menu && !g_block && ikb_foreground() && ikb_captured(); }
 static SDL_Gamepad *pad;
 static uint64_t next_scan;
+static volatile int32_t rumble_ready;   // the open gamepad has rumble motors (what input_rumble returns)
+static void rumble_cancel(void);
 static int pad_rumble;               // the open gamepad has rumble motors
 static volatile int32_t pad_labels[4];  // ... and the labels of its south, east, west, north buttons (PAD_LABEL_*), any thread
 static int pad_east_a;               // ... and labels its east face button A (Nintendo layout under TOTK_PAD_LAYOUT=auto)
@@ -102,6 +104,8 @@ static void script_load(void) {
     int cap = 0, ln = 0;
     while (fgets(line, sizeof line, f)) {
         ln++;
+        // Editors may save the script as UTF-8 with a BOM; it is not part of the first event's time.
+        if (ln == 1 && !strncmp(line, "\xef\xbb\xbf", 3)) memmove(line, line + 3, strlen(line + 3) + 1);
         char *h = strchr(line, '#');
         if (h) *h = 0;
         char name[32];
@@ -145,6 +149,10 @@ static void script_load(void) {
     fclose(f);
     rt_log("input: script %s, %d events", path, script_n);
 }
+
+// Under lock: the Switch buttons the input script pressed in the last poll, apart from the keys' and the gamepad's, so
+// a gamepad combo can count a scripted press as the gamepad's without counting the keys bound to the same buttons
+static uint64_t script_seen;
 
 static void script_apply(uint64_t *b, int32_t sl[2], int32_t sr[2]) {
     if (!script_state) script_load();
@@ -216,13 +224,22 @@ static void rec_flush_all(void) {
     fflush(rec);
 }
 
+// Normal shutdown uses plat_exit, which bypasses atexit. Close under the poll lock so late input cannot add tails.
+void input_record_save(void) {
+    plat_mutex_lock(&lock);
+    rec_flush_all();
+    if (rec) fclose(rec), rec = NULL;
+    rec_state = -1;
+    plat_mutex_unlock(&lock);
+}
+
 static void rec_apply(uint64_t b, const int32_t sl[2], const int32_t sr[2]) {
     if (!rec_state) {
         const char *path = cfg_get("TOTK_INPUT_RECORD");   // no default: not recording when unset
         rec = path && *path ? fopen(path, "w") : NULL;
         rec_state = rec ? 1 : -1;
         if (path && *path && !rec) rt_log("input: cannot open TOTK_INPUT_RECORD %s", path);
-        if (rec) { fprintf(rec, "# Recorded input (TOTK_INPUT_RECORD); frame = 60 Hz ticks of game time, @ms = world clock.\n"); atexit(rec_flush_all);
+        if (rec) { fprintf(rec, "# Recorded input (TOTK_INPUT_RECORD); frame = 60 Hz ticks of game time, @ms = world clock.\n"); atexit(input_record_save);
                    rt_log("input: recording to %s", path); }
     }
     if (rec_state != 1) return;
@@ -267,7 +284,8 @@ static void rec_apply(uint64_t b, const int32_t sl[2], const int32_t sr[2]) {
 
 void input_direct_mouse_sample(int enabled, int32_t *dx, int32_t *dy) {
     plat_mutex_lock(&lock);
-    enabled = enabled && !g_block && !g_menu;
+    // the moving free camera takes the mouse (freecam_gate)
+    enabled = enabled && !g_block && !g_menu && freecam_state() != FREECAM_MOVE;
     *dx = script_mouse[0]; *dy = script_mouse[1];
     script_mouse[0] = script_mouse[1] = 0;
     if (!enabled) { *dx = *dy = 0; }
@@ -362,6 +380,14 @@ static void walk_get(void) {
 static int mouse_selector;
 int input_direct_mouse_selector_active(void) { return __atomic_load_n(&mouse_selector, __ATOMIC_RELAXED) != 0; }
 
+// A script's MOUSE line within the last 100 ms (under `lock`): mouse_camera then makes a stick of it
+static uint64_t script_mouse_at;
+static int input_script_mouse_recent(void) {
+    uint64_t now = plat_now_ns();
+    if (script_mouse[0] || script_mouse[1]) script_mouse_at = now;
+    return script_mouse_at && now - script_mouse_at < 100000000ull;
+}
+
 // Selector 1 is a radial wheel, 2..4 are distinct horizontal quick lists; only a wheel retains a virtual cursor.
 // Under `lock`.
 static void mouse_camera(int32_t out[2], int selector) {
@@ -394,7 +420,10 @@ static void mouse_camera(int32_t out[2], int selector) {
         frame = ~0ull;
         return;   // the camera update takes the raw counts itself, once, outside the HID stick path
     }
-    if (!ikb_captured()) {
+    // A script's MOUSE lines move the stick as the mouse does, captured or not (in direct mode the camera hook takes
+    // them, input_direct_mouse_sample): for 100 ms after one the stick is the mouse's, as while captured
+    int scripted = input_script_mouse_recent();
+    if (!ikb_captured() && !scripted) {
         ikb_mouse_take(&dx, &dy);
         held[0] = held[1] = 0;
         frame = ~0ull;
@@ -404,6 +433,9 @@ static void mouse_camera(int32_t out[2], int selector) {
         if (fr != frame) {
             double dt = age < 0.004 ? 0.004 : age > 0.1 ? 0.1 : age;
             ikb_mouse_take(&dx, &dy);
+            if (!ikb_captured()) dx = dy = 0;
+            dx += script_mouse[0], dy += script_mouse[1];
+            script_mouse[0] = script_mouse[1] = 0;
             input_mouse_stick(dx, dy, dt, mouse_sens_get(), held);
             frame = fr;
             t0 = now;
@@ -509,8 +541,12 @@ static void scan_pads(void) {
         else SDL_CloseGamepad(pad);
         pad = NULL;
         pad_hidden = 0;
+        plat_xchg32(&rumble_ready, 0);
+        rumble_cancel();
     }
     if (pad) {
+        plat_xchg32(&rumble_ready, 0);
+        rumble_cancel();
         SDL_CloseGamepad(pad); pad = NULL; sensor_pad = 0; sensor_ok = 0;
         // Its bias and an attempt collecting from it go with it; the next pad gets its own in pad_bias_select.
         motion_bias_reset(motion_global());
@@ -532,6 +568,7 @@ static void scan_pads(void) {
     if (!pad) return;
     pad_hidden = steam_hidden_n && steam_hidden_id(SDL_GetGamepadID(pad));
     pad_rumble = SDL_GetBooleanProperty(SDL_GetGamepadProperties(pad), SDL_PROP_GAMEPAD_CAP_RUMBLE_BOOLEAN, false);
+    plat_xchg32(&rumble_ready, pad_rumble);
     pad_east_a = SDL_GetGamepadButtonLabel(pad, SDL_GAMEPAD_BUTTON_EAST) == SDL_GAMEPAD_BUTTON_LABEL_A;
     for (int i = 0; i < 4; i++) {
         SDL_GamepadButtonLabel lb = SDL_GetGamepadButtonLabel(pad, pad_sdl[PAD_SOUTH + i]);
@@ -568,31 +605,55 @@ static int pad_layout_get(void) {
     return pad_layout;
 }
 
-// The TOTK_BIND_* values last applied, one per line; the tables are built again when one changes (the menu's remapping rows write
-// them while the game runs). Under lock.
+// The parser's bounded prefix of each TOTK_BIND_* value last applied; the tables are built again when one changes
+// (the menu's remapping rows write them while the game runs). Under lock.
 static unsigned binds_seen = ~0u;
-static char binds_applied[4096];
+static int binds_ready;
+static char binds_applied[ACTION_COUNT][INPUT_BINDING_TEXT_MAX];
 
-static void binds_refresh(void) {
-    unsigned v = cfg_version();
-    if (v == binds_seen) return;
-    binds_seen = v;
-    char now[sizeof binds_applied];
-    size_t len = 0;
+// Keep the text buffer off the unchanged configuration's polling stack.
+static __attribute__((noinline)) void binds_refresh_changed(void) {
+    char now[INPUT_BINDING_TEXT_MAX];
+    int changed = !binds_ready;
     for (int a = 0; a < ACTION_COUNT; a++) {
         char var[32];
         snprintf(var, sizeof var, "TOTK_BIND_%s", input_action_name(a));
         const char *s = cfg_get(var);
-        len += (size_t)snprintf(now + len, len < sizeof now ? sizeof now - len : 0, "%s\n", s ? s : "");
+        snprintf(now, sizeof now, "%s", s ? s : "");
+        if (strcmp(now, binds_applied[a])) {
+            memcpy(binds_applied[a], now, strlen(now) + 1);
+            changed = 1;
+        }
     }
-    if (!strcmp(now, binds_applied)) return;
-    memcpy(binds_applied, now, sizeof now);
+    if (!changed) return;
+    binds_ready = 1;
     input_map_configure();
+}
+
+static void binds_refresh(void) {
+    unsigned v = cfg_version();
+    if (binds_ready && v == binds_seen) return;
+    binds_seen = v;
+    binds_refresh_changed();
 }
 
 // TOTK_TEST_PAD=<lx>,<ly>,<rx>,<ry> (test runs): an SDL virtual gamepad whose sticks rest at these raw SDL axis values
 // (-32768..32767, down is +y), attached before the first scan so it is the gamepad the game reads: drift and full
 // deflection go through the same mapping and dead zone as a real pad.
+// TOTK_TEST_PAD_RUMBLE_MS=<n>: the test gamepad has rumble and each write to it takes n ms (a slow Bluetooth HID write),
+// to show that input_rumble does not wait for it. Read with cfg_get, as TOTK_TEST_PAD is: a test variable has no row in
+// the settings table, and cfg_int stops the game on a name without one.
+static int test_pad_rumble_ms(void) {
+    const char *e = cfg_get("TOTK_TEST_PAD_RUMBLE_MS");
+    return e ? atoi(e) : 0;
+}
+
+static bool test_pad_rumble(void *userdata, Uint16 low, Uint16 high) {
+    (void)userdata; (void)low; (void)high;
+    plat_wait_ns((uint64_t)test_pad_rumble_ms() * 1000000ull);
+    return true;
+}
+
 static void test_pad_attach(void) {
     static SDL_Joystick *joy;   // kept open: a virtual joystick's axes are set through an open handle
     const char *e = cfg_get("TOTK_TEST_PAD");
@@ -608,6 +669,7 @@ static void test_pad_attach(void) {
     d.naxes = SDL_GAMEPAD_AXIS_COUNT;
     d.nbuttons = SDL_GAMEPAD_BUTTON_COUNT;
     d.name = "TotK test gamepad";
+    if (test_pad_rumble_ms() > 0) d.Rumble = test_pad_rumble;
     SDL_JoystickID id = SDL_AttachVirtualJoystick(&d);
     joy = id ? SDL_OpenJoystick(id) : NULL;
     if (!joy) {
@@ -630,9 +692,23 @@ static void start(void) {
     // window lacks keyboard focus (SDL_PrivateJoystickShouldIgnoreEvent in SDL_joystick.c; centring and releases
     // pass). That applies where the window is SDL's (Linux); the Win32 window on Windows is not an SDL window. The
     // game keeps running out of focus by default (TOTK_ASSUME_FOCUS, ov_system.c oe_set_focus), so the gamepad has to
-    // keep working there. With the setting off the game's main thread waits while unfocused and reads no input, so
-    // the hint can stay on for the whole run.
-    SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
+    // keep working there (#971). With the setting off the game's main thread waits while unfocused and reads no input,
+    // so the hint can stay on for the whole run. A game Steam started is the exception (input_pad_background_pick):
+    // Steam's overlay and menus take the focus while they are open, and the presses meant for them reached the game
+    // too (#1462). Steam sets SteamGameId for its own games and for non-Steam shortcuts, SteamOverlayGameId with the
+    // overlay. TOTK_PAD_BACKGROUND = 1 or 0 decides it either way. On Windows the game window is not SDL's, so SDL never
+    // drops events for focus there and the Steam check is left out: the hint stays as it was.
+#ifdef _WIN32
+    int under_steam = 0;
+#else
+    const char *gid = getenv("SteamGameId"), *ogid = getenv("SteamOverlayGameId");
+    int under_steam = (gid && *gid) || (ogid && *ogid);
+#endif
+    const char *bg = cfg_value("TOTK_PAD_BACKGROUND");
+    if (input_pad_background_pick(bg, under_steam)) SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
+    else
+        rt_log("input: the gamepad pauses while the window has no focus (%s)",
+               strcmp(bg, "0") ? "Steam started the game; pad_background = 1 keeps it" : "pad_background = 0");
     if (!SDL_Init(SDL_INIT_GAMEPAD)) { state = -1; rt_log("input: SDL gamepad init failed (%s), keyboard only", SDL_GetError()); }
     else state = 1;
     if (state == 1) test_pad_attach();
@@ -767,13 +843,147 @@ static int pad_physical(uint8_t pd[PAD_COUNT]) {
 
 // Under lock, state 1: the open gamepad's buttons (Switch bits after TOTK_PAD_LAYOUT and the TOTK_BIND_* lines) and
 // sticks; 0 without a connected gamepad.
+// Under lock: the last pad_read's inputs by position, [PAD_GUIDE] the Home / Guide button (no Switch button), and its
+// left and right trigger axes, 0..32767: what the gamepad combos and the free camera read
+#define PAD_GUIDE PAD_COUNT
+static uint8_t pad_seen[PAD_COUNT + 1];
+static int16_t trigger_seen[2];
+
 static int pad_read(uint64_t *b, int32_t sl[2], int32_t sr[2]) {
     uint8_t pd[PAD_COUNT] = {0};
-    if (!pad_physical(pd)) return 0;
+    if (!pad_physical(pd)) {
+        memset(pad_seen, 0, sizeof pad_seen);
+        memset(trigger_seen, 0, sizeof trigger_seen);
+        return 0;
+    }
+    memcpy(pad_seen, pd, sizeof pd);
+    pad_seen[PAD_GUIDE] = SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_GUIDE);
+    trigger_seen[0] = SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_LEFT_TRIGGER);
+    trigger_seen[1] = SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER);
     *b |= input_map_pad_buttons(pd, pad_layout_get());
     stick(SDL_GAMEPAD_AXIS_LEFTX, SDL_GAMEPAD_AXIS_LEFTY, stick_dead_get(0), sl);
     stick(SDL_GAMEPAD_AXIS_RIGHTX, SDL_GAMEPAD_AXIS_RIGHTY, stick_dead_get(1), sr);
     return 1;
+}
+
+uint32_t input_pad_combo(const char *env, const char *s) {
+    uint32_t mask = 0;
+    char name[32];
+    size_t n = 0;
+    for (const char *c = s;; c++) {
+        if (*c && *c != '+' && *c != ' ') {
+            if (n < sizeof name - 1) name[n++] = *c;
+            continue;
+        }
+        if (n) {
+            name[n] = 0;
+            int p = !strcasecmp(name, "guide") || !strcasecmp(name, "home") ? PAD_GUIDE : input_pad_id(name);
+            if (p == PAD_NONE) {
+                rt_log("input: %s=%s: %s is not a gamepad button (south east west north lstick rstick "
+                       "l r zl zr start back guide dpad_*, paddles)", env, s, name);
+                return 0;
+            }
+            mask |= 1u << p;
+            n = 0;
+        }
+        if (!*c) break;
+    }
+    return mask;
+}
+
+// TOTK_FREECAM_PAD (live): the combo that switches the free camera (freecam.c), for example zl+zr+lstick (LT+RT+L3);
+// none, the default (the settings table), for no combo. Under lock.
+static uint32_t freecam_pad_mask(void) {
+    static unsigned seen;
+    static int read;
+    static uint32_t mask;
+    unsigned v = cfg_version();
+    if (read && v == seen) return mask;
+    read = 1, seen = v;
+    const char *s = cfg_value("TOTK_FREECAM_PAD");
+    mask = *s && strcasecmp(s, "none") ? input_pad_combo("TOTK_FREECAM_PAD", s) : 0;
+    return mask;
+}
+
+// TOTK_FREECAM_KEY (live): the key that switches the free camera; none, the default (the settings table), for no key.
+// Under lock.
+static int freecam_key(void) {
+    static unsigned seen;
+    static int read, key;
+    unsigned v = cfg_version();
+    if (read && v == seen) return key;
+    read = 1, seen = v;
+    const char *s = cfg_value("TOTK_FREECAM_KEY");
+    key = !*s || !strcasecmp(s, "none") ? KEY_NONE : input_key_id(s);
+    if (key == KEY_NONE && *s && strcasecmp(s, "none"))
+        rt_log("input: TOTK_FREECAM_KEY=%s is not a key name (docs/controls.md)", s);
+    return key;
+}
+
+static float trigger_unit(int16_t v) {   // 0..1 past a 5 % dead zone
+    float t = v / 32767.0f;
+    return t < 0.05f ? 0 : (t - 0.05f) / 0.95f;
+}
+
+// The free camera combo, latched like Minus+Plus (input_map.c, chord): once every button of it is down (on the gamepad,
+// or pressed by an input script) the free camera steps once (off, move, lock), and the buttons stay hidden from the
+// game until all are released; the free camera key steps it on its press. While the free camera moves it gets the
+// input and the game gets nothing, so Link stands still: the sticks (the keys' sticks merged into sl and sr), the
+// trigger axes or else ZL and ZR as buttons, a press of L or R as a speed click, and the mouse's motion, which
+// input_direct_mouse_sample then keeps from the game's camera. ZL, ZR, L and R are the merged Switch buttons, so the
+// keys bound to them count. Locked, the game gets the input as it is (freecam.c: the game steers Link by the camera it
+// draws). Off for other updates and with the freecam patch set off. Under lock.
+static void freecam_gate(uint64_t *b, int32_t sl[2], int32_t sr[2]) {
+    static int held, key_held, available = -1, shoulder[2];
+    if (available < 0) available = freecam_available();
+    uint32_t mask = available ? freecam_pad_mask() : 0, raw = 0;
+    int layout = pad_layout_get();
+    for (int p = PAD_SOUTH; p <= PAD_GUIDE; p++) {
+        if (!(mask >> p & 1)) continue;
+        // A position counts as down on the gamepad or when the input script presses the Switch buttons it stands for,
+        // as a gamepad would; the keys bound to those buttons do not (the free camera key is theirs). Home has no
+        // Switch button: gamepad only.
+        uint8_t one[PAD_COUNT] = {0};
+        if (p < PAD_COUNT) one[p] = 1;
+        if (pad_seen[p] || (p < PAD_COUNT && script_seen & input_map_pad_buttons(one, layout))) raw |= 1u << p;
+    }
+    if (!mask) held = 0;
+    else if (held) held = raw != 0;
+    else if (raw == mask) {
+        held = 1;
+        freecam_cycle();
+    }
+    int key = available ? freecam_key() : KEY_NONE;
+    int key_down = key != KEY_NONE && ikb_foreground() && ikb_down(key);
+    if (key_down && !key_held) freecam_cycle();
+    key_held = key_down;
+    if (available && freecam_state() == FREECAM_MOVE) {
+        float lt = trigger_unit(trigger_seen[0]), rt = trigger_unit(trigger_seen[1]);
+        if (*b >> B_ZL & 1) lt = 1;
+        if (*b >> B_ZR & 1) rt = 1;
+        FreecamPad fp = {sl[0] / (float)STICK_MAX, sl[1] / (float)STICK_MAX, sr[0] / (float)STICK_MAX,
+                         sr[1] / (float)STICK_MAX, lt, rt};
+        freecam_pad(&fp);
+        for (int k = 0; k < 2; k++) {
+            int down = (int)(*b >> (k ? B_R : B_L) & 1);
+            if (down && !shoulder[k]) freecam_speed_click(k);
+            shoulder[k] = down;
+        }
+        if (ikb_captured() && ikb_foreground() && input_cursor_allowed()) {
+            int32_t x, y;
+            ikb_mouse_take(&x, &y);   // what the stick emulation left (none in that mode: it is in sr already)
+            float deg = 0.08f * mouse_sens_get();   // the game camera's rate a count (mouse_direct.c DEG_PER_COUNT)
+            if (x || y) freecam_mouse(x * deg, y * deg);
+        }
+        *b = 0;
+        sl[0] = sl[1] = sr[0] = sr[1] = 0;
+        return;
+    }
+    shoulder[0] = shoulder[1] = 1;   // a shoulder held when the free camera starts is no click
+    if (!held) return;
+    uint8_t sub[PAD_COUNT] = {0};
+    for (int p = PAD_SOUTH; p < PAD_COUNT; p++) sub[p] = mask >> p & 1;
+    *b &= ~input_map_pad_buttons(sub, pad_layout_get());
 }
 
 int input_pad_stick_percent(double pct[2]) {
@@ -885,7 +1095,16 @@ static void poll_merged(uint64_t *buttons, int32_t *lx, int32_t *ly, int32_t *rx
         if (pad_used) __atomic_store_n(&g_kbm_last, 0, __ATOMIC_RELAXED);
         else if (kbm_used) __atomic_store_n(&g_kbm_last, 1, __ATOMIC_RELAXED);
     }
-    script_apply(&b, sl, sr);
+    // Without the keyboard and mouse poll above (TOTK_INPUT=none in scripted runs, or the window in the background), a
+    // script's MOUSE lines still move the right stick wherever the mouse would (mouse_camera)
+    if (!(state > 0 && ikb_foreground()) && input_script_mouse_recent() && !input_direct_mouse_active()) {
+        int32_t k[2];
+        mouse_camera(k, 0);
+        pick(&sr[0], &sr[1], k[0], k[1]);
+    }
+    script_seen = 0;
+    script_apply(&script_seen, sl, sr);
+    b |= script_seen;
     wheel_route(&b, sl, sr);
     gameplay_tweaks_apply(__atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED), input_gameplay_active(), &b, &sl[0], &sl[1], &sr[0], &sr[1]);
     rec_apply(b, sl, sr);
@@ -896,6 +1115,7 @@ static void poll_merged(uint64_t *buttons, int32_t *lx, int32_t *ly, int32_t *rx
     static int overlay_held;   // L3+R3 step the performance overlay (F10)
     int overlay = input_overlay_gate(&overlay_held, &b);
     sl[0] = st[0], sl[1] = st[1], sr[0] = st[2], sr[1] = st[3];
+    freecam_gate(&b, sl, sr);   // TOTK_FREECAM_PAD steps the free camera, which takes the pad while moving (freecam.c)
     plat_mutex_unlock(&lock);
     if (toggle) menu_toggle();
     if (overlay) menu_perf_cycle();
@@ -1041,17 +1261,83 @@ int input_rumble_triggers_enabled(void) {
     return cfg_bool("TOTK_RUMBLE_TRIGGERS");
 }
 
-int input_rumble(uint16_t low, uint16_t high, uint32_t ms) {
-    int ok = 0;
-    static int triggers = -1;
-    static unsigned seen;
-    if (triggers < 0 || seen != cfg_version()) seen = cfg_version(), triggers = input_rumble_triggers_enabled();
+// The rumble worker. input_rumble only stores the newest request (rq) and wakes the worker; the worker sends it to the
+// gamepad. A Bluetooth HID write can block for tens of milliseconds, and the callers are the guest thread that runs
+// SendVibrationValue and every path that takes `lock`, so no SDL rumble call is made on them. Requests that pile up
+// while the worker is in a write are dropped except the newest (Savage Wind Recomp, commit a8ad674, does the same for
+// issue #730).
+//
+// The worker takes its own handle on the open gamepad under `lock` (SDL_OpenGamepad of an open pad's id returns the same
+// object with its reference count raised) and releases `lock` before the write, so a scan_pads close of `pad` meanwhile
+// only drops one reference and the object lives until the worker's SDL_CloseGamepad. SDL itself serialises the write
+// with its other joystick calls (SDL_RumbleJoystick runs under the joystick lock), so a poll or motion_main's
+// SDL_UpdateGamepads that lands inside a slow write still waits for it; the thread that sends rumble and the other
+// `lock` users that make no SDL gamepad call do not.
+typedef struct { uint16_t low, high; uint32_t ms; int pending; } RumbleReq;
+static PlatMutex rq_lock = PLAT_MUTEX_INIT;   // guards rq, rumble_stop and rumble_thread; taken after `lock`, never before it
+static PlatCond rq_cond = PLAT_COND_INIT;
+static RumbleReq rq;
+static int rumble_stop;
+static PlatThread *rumble_thread;
+
+static void rumble_write(uint16_t low, uint16_t high, uint32_t ms) {
+    SDL_Gamepad *g = NULL;
+    int triggers = input_rumble_triggers_enabled();
     plat_mutex_lock(&lock);
-    if (state == 1 && pad && pad_rumble) {
-        ok = SDL_RumbleGamepad(pad, low, high, ms);
-        if (triggers) SDL_RumbleGamepadTriggers(pad, high, high, ms);   // unsupported pads return false: ignored
-    }
+    if (state == 1 && pad && pad_rumble) g = SDL_OpenGamepad(SDL_GetGamepadID(pad));
     plat_mutex_unlock(&lock);
+    if (!g) return;
+    SDL_RumbleGamepad(g, low, high, ms);
+    if (triggers) SDL_RumbleGamepadTriggers(g, high, high, ms);   // unsupported pads return false: ignored
+    SDL_CloseGamepad(g);
+}
+
+static void rumble_main(void *arg) {
+    (void)arg;
+    plat_mutex_lock(&rq_lock);
+    for (;;) {
+        while (!rq.pending && !rumble_stop) plat_cond_wait(&rq_cond, &rq_lock);
+        if (!rq.pending) break;
+        RumbleReq r = rq;
+        rq.pending = 0;
+        plat_mutex_unlock(&rq_lock);
+        rumble_write(r.low, r.high, r.ms);
+        plat_mutex_lock(&rq_lock);
+    }
+    plat_mutex_unlock(&rq_lock);
+}
+
+// Stops the motors and the worker at exit: a pad keeps its last request running for its duration otherwise.
+static void rumble_exit(void) {
+    plat_mutex_lock(&rq_lock);
+    PlatThread *t = rumble_thread;
+    rq = (RumbleReq){0, 0, 0, 1};
+    rumble_stop = 1;
+    plat_cond_signal(&rq_cond);
+    plat_mutex_unlock(&rq_lock);
+    if (t) plat_thread_join_ns(t, 300000000ull);   // a write stuck past this is left to the exit
+}
+
+// Drops the request that has not been sent yet (the gamepad it was for went away). A request in flight holds its own
+// handle and ends by itself. Under lock.
+static void rumble_cancel(void) {
+    plat_mutex_lock(&rq_lock);
+    rq.pending = 0;
+    plat_mutex_unlock(&rq_lock);
+}
+
+int input_rumble(uint16_t low, uint16_t high, uint32_t ms) {
+    int ok = __atomic_load_n(&rumble_ready, __ATOMIC_ACQUIRE);
+    if (!ok) return 0;
+    plat_mutex_lock(&rq_lock);
+    if (!rumble_thread && !rumble_stop) {
+        rumble_thread = plat_thread_new(rumble_main, NULL, "rumble");
+        if (!rumble_thread) rt_fatal("input: cannot start the rumble thread");
+        atexit(rumble_exit);
+    }
+    rq = (RumbleReq){low, high, ms, 1};
+    plat_cond_signal(&rq_cond);
+    plat_mutex_unlock(&rq_lock);
     return ok;
 }
 

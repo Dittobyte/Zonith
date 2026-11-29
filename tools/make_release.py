@@ -12,8 +12,7 @@ cached in toolchain/release-dl/ and checked against the sha256 in PINS; a mismat
     llvm/      llvm-mingw, x86_64 only, the files clang and lld need to compile and link totk.exe
     runtime/   libtotkrt.a and libtotkrt-v2.a (build_game.py --make-runtime-lib with llvm/, x86-64-v3 and v2), the
                runtime headers, the INSTALL_SIDE sources of build_game.py (compiled per install), deps/ (headers and import
-               libraries of SDL3, Opus, libvpx, Vulkan and VMA,
-               and the FSR 3.1 libraries built from the pinned UniversalScalers-Vulkan source; needs cmake)
+               libraries of SDL3, Opus, libvpx, Vulkan and VMA)
     bin/       totk_xlate.exe (+ .id), hactool.exe, SDL3.dll (upstream), libopus-0.dll, ninja.exe
     recomp/, tools/, data/, installer/, licenses/, THIRD_PARTY_NOTICES.md, totk.ini.example
     data/pgo-<v>.profdata  build/pgo's execution profile of an update (tools/pgo.py) and its .json record: the
@@ -61,6 +60,8 @@ import pgo  # noqa: E402
 import shader_list  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+from installer.guilogic import UI_LANGUAGES  # noqa: E402
 MAIN_ROOT = (ROOT / 'build').resolve().parent   # build/, generated/, toolchain/ and refs/ are junctions in a worktree
 DL = MAIN_ROOT / 'toolchain' / 'release-dl'
 WORK = MAIN_ROOT / 'toolchain' / 'release-work'   # unpacked downloads
@@ -70,8 +71,6 @@ MSYS2 = 'https://repo.msys2.org/mingw/ucrt64/'
 SDL_VERSION = '3.4.20'
 LLVM_VERSION = '20261020'
 MNG_COMMIT = 'b75be8cfa704df3701e86130c8ced268e79d6b11'   # MacNativeGames, the shader list (refs/MacNativeGames)
-# UniversalScalers-Vulkan (formerly FSR-Vulkan): the FSR 3.1.5 upscaler for runtime/vk_fsr3.c (build_ffx)
-FFX_COMMIT = 'c64f093404125e960813f95f1996c14780f0dd69'
 # name: (url, sha256)
 PINS = {
     'python-embed': ('https://www.python.org/ftp/python/3.14.9/python-3.14.9-embed-amd64.zip',
@@ -101,8 +100,6 @@ PINS = {
             '44c81162337915afecda3185f66fd98268a54454580b2717080c9dfef57fe781'),
     'zstd': (MSYS2 + 'mingw-w64-ucrt-x86_64-zstd-1.5.7-2-any.pkg.tar.zst',   # static libzstd.a (runtime/resolution.c)
              'dbdb8427280046a2b41697780aa4c52983b708082b0da4755951dc3bea96ca89'),
-    'fsr-vulkan': (f'https://github.com/FireBurn/UniversalScalers-Vulkan/archive/{FFX_COMMIT}.tar.gz',   # source
-                   'a7bd487de070d1bf94b0fbaecbafcd32ca20bcc757f4827da82f522bfa59e49a'),
 }
 # The component MSI inside the python.org installer that carries Tcl/Tk and tkinter (Burn names its payloads a0..a27).
 TCLTK_PAYLOAD = ('a12', 'ac87609db3f715404dd41a989c2f1706ea1512f3d86217f938d11c63af8eb505')
@@ -146,8 +143,6 @@ def fetch(name):
         path = DL / f'{name}-9.0.4.tar.gz'   # upstream archives have identical basenames
     if name == 'libvpx-src':
         path = DL / 'libvpx-1.17.0.tar.gz'
-    if name == 'fsr-vulkan':
-        path = DL / f'UniversalScalers-Vulkan-{FFX_COMMIT[:12]}.tar.gz'
     if path.is_file():
         if sha256_file(path) == want:
             return path
@@ -362,41 +357,6 @@ def build_deps(out):
     shutil.copy2(zstd / 'lib' / 'libzstd.a', d / 'lib')
 
 
-def ffx_source():
-    return unpack('fsr-vulkan') / f'UniversalScalers-Vulkan-{FFX_COMMIT}'
-
-
-def build_ffx(out, llvm):
-    """runtime/deps: FSR 3.1 for runtime/vk_fsr3.c, built from the pinned UniversalScalers-Vulkan source with the
-    folder's llvm/, ninja and Vulkan headers as tools/ffx/README.md describes: the upscaler's two static libraries, the
-    shader-blob stubs of tools/ffx/ffx_fsr3_blobs.cpp and the bridge header. Needs cmake (on PATH, else MSYS2 UCRT64's)."""
-    cmake = shutil.which('cmake') or r'C:\msys64\ucrt64\bin\cmake.exe'
-    if not Path(cmake).is_file():
-        sys.exit('cmake not found: install MSYS2 UCRT64 cmake (pacman -S mingw-w64-ucrt-x86_64-cmake)')
-    src, build, deps = ffx_source(), WORK / 'fsr-vulkan-build', out / 'runtime' / 'deps'
-    shutil.rmtree(build, ignore_errors=True)
-    off = ['TESTS', 'PROBE', 'FSR3_HOST', 'FSR3_VK_BACKEND', 'FSR4_V07_VULKAN', 'INSTALL']
-    run([cmake, '-S', src, '-B', build, '-G', 'Ninja', '-DCMAKE_BUILD_TYPE=Release',
-         f'-DCMAKE_MAKE_PROGRAM={(out / "bin" / "ninja.exe").as_posix()}',
-         f'-DCMAKE_C_COMPILER={(llvm / "bin" / "x86_64-w64-mingw32-clang.exe").as_posix()}',
-         f'-DCMAKE_CXX_COMPILER={(llvm / "bin" / "x86_64-w64-mingw32-clang++.exe").as_posix()}',
-         f'-DVulkan_INCLUDE_DIR={(deps / "include").as_posix()}',
-         f'-DVulkan_LIBRARY={(deps / "lib" / "libvulkan-1.dll.a").as_posix()}',
-         '-DFFX_VK_PORTABLE_BUILD_FSR3_3_1_5_SCAFFOLD=ON', *[f'-DFFX_VK_PORTABLE_BUILD_{o}=OFF' for o in off]])
-    run([cmake, '--build', build, '--target', 'ffx_vulkan_fsr3_vk_backend_3_1_5', 'ffx_vulkan_portable'])
-    kit = src / 'upstream' / 'ffx-2.3.0' / 'Kits' / 'FidelityFX'
-    blobs = build / 'ffx_fsr3_blobs.o'
-    run([llvm / 'bin' / 'x86_64-w64-mingw32-clang++.exe', '-O2', '-std=c++17', '-c',
-         '-include', src / 'src' / 'ffx_1_1_4_portability.hpp',
-         *[a for d in ('api/include', 'api/internal', 'upscalers/include', 'upscalers/fsr3/include',
-                       'upscalers/fsr3/internal') for a in ('-I', kit / d)],
-         ROOT / 'tools' / 'ffx' / 'ffx_fsr3_blobs.cpp', '-o', blobs])
-    run([llvm / 'bin' / 'llvm-ar.exe', 'rcs', deps / 'lib' / 'libffx_vulkan_fsr3_blobs.a', blobs])
-    for lib in ('libffx_vulkan_fsr3_vk_backend_3_1_5.a', 'libffx_vulkan_portable.a'):
-        shutil.copy2(build / lib, deps / 'lib' / lib)
-    shutil.copy2(src / 'include' / 'ffx_vk_fsr3_3_1_5_bridge.h', deps / 'include')
-
-
 def collect_licenses(out):
     lic = out / 'licenses'
     lic.mkdir(parents=True, exist_ok=True)
@@ -408,10 +368,9 @@ def collect_licenses(out):
         (unpack('sdl3-dll') / 'LICENSE.txt', 'SDL3-LICENSE.txt'),
         (unpack('zstd') / 'ucrt64' / 'share' / 'licenses' / 'zstd' / 'LICENSE', 'zstd-LICENSE.txt'),
         (ROOT / 'runtime' / 'shaders' / 'ffx' / 'LICENSE.txt', 'FidelityFX-FSR-LICENSE.txt'),
+        (ROOT / 'runtime' / 'third_party' / 'FidelityFX' / 'LICENSE.txt', 'FidelityFX-SDK-LICENSE.txt'),
         (MAIN_ROOT / 'toolchain' / 'hactool' / 'LICENSE', 'hactool-LICENSE.txt'),
         (MAIN_ROOT / 'refs' / 'MacNativeGames' / 'LICENSE', 'MacNativeGames-LICENSE.txt'),
-        (ffx_source() / 'LICENSE.txt', 'UniversalScalers-Vulkan-LICENSE.txt'),
-        (ffx_source() / 'NOTICE.md', 'UniversalScalers-Vulkan-NOTICE.md'),   # which AMD files, under which notices
     ]
     for src, name in pairs:
         shutil.copy2(src, lic / name)
@@ -534,10 +493,10 @@ def c_wide(text):
 
 
 def launcher_header(path):
-    """launcher_text.h: the launcher's two messages in English, Russian, Brazilian Portuguese and Simplified Chinese,
-    taken from the installer's catalog (LAUNCHER_TITLE_PT_BR for pt-BR.json, LAUNCHER_TITLE_ZH_HANS for zh-Hans.json)."""
-    lines = ['/* generated by tools/make_release.py from installer/text/{en,ru,pt-BR,zh-Hans}.json */']
-    for lang in ('en', 'ru', 'pt-BR', 'zh-Hans'):
+    """launcher_text.h: the launcher's two messages in every window language, taken from the installer's catalog
+    (LAUNCHER_TITLE_PT_BR for pt-BR.json, LAUNCHER_TITLE_ZH_HANS for zh-Hans.json...)."""
+    lines = [f'/* generated by tools/make_release.py from installer/text/{{{",".join(UI_LANGUAGES)}}}.json */']
+    for lang in UI_LANGUAGES:
         texts = json.loads((ROOT / 'installer' / 'text' / f'{lang}.json').read_text(encoding='utf-8'))
         for key in ('title', 'python_missing'):
             macro = f'LAUNCHER_{key.upper()}_{lang.upper().replace("-", "_")}'
@@ -591,7 +550,7 @@ def check_bundle(out):
     r = subprocess.run([py, '-m', 'installer.gui', '--selftest'], cwd=out, env=env, capture_output=True, text=True, timeout=300)
     if r.returncode:
         sys.exit(f'bundle check: window selftest exit {r.returncode}\n{r.stdout[-2000:]}\n{r.stderr[-2000:]}')
-    print('bundle check: the window built every screen in both languages and closed')
+    print('bundle check: the window built every screen in every language and closed')
 
 
 def sizes(out):
@@ -664,7 +623,6 @@ def main():
     llvm = build_llvm(out)
     build_bin(out)
     build_deps(out)
-    build_ffx(out, llvm)
     pgo = profiles()
     runtime_lib(out, llvm, pgo)
     build_sources(out, pgo)
