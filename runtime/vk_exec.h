@@ -57,10 +57,13 @@ typedef struct {
     uint64_t barrier_bit[8];                  // the game's Barrier calls that carry NVN barrier bit 0..7 (TOTK_TRACE=gfx)
     uint64_t barrier_merged;                  // the game's Barrier calls the open pass went on through (barrier_merge)
     uint64_t barrier_undone;                  // passes a draw then ended for a read the merge cannot order (merge_guard)
+    uint64_t undone_color, undone_depth;      // of those, for sampling a colour target / the depth target the draw does
+                                              // not write itself (vk_exec_draw.c merge_unwritten_reads)
     uint64_t pass_end_rt, pass_end_barrier;   // passes ended by other render targets, by the game's own Barrier (TOTK_TRACE=gfx)
     uint64_t fb_draws, fb_barriers, fb_restarts, fb_layouts;   // feedback loops: draws sampling a written target of
                                                                // their pass, in-pass barriers, pass restarts, layout
                                                                // transitions
+    uint64_t fb_splits;                       // draws recorded as runs of connected triangles (vk_exec_draw.c feedback_split)
 } VkExecFrame;
 
 // A record the scan of a chunked replay planned before an op: a contact shadow march (vk_contact.c: vk_contact_plan
@@ -73,6 +76,9 @@ typedef struct VkExecJob {
     int chunk;                           // vk_exec.c: the chunk that holds the op
     VkExecTarget scene, depth;           // contact: the scene colour and the linear depth; DLSS: the light target to copy
                                          // (mask) or the scaling pass's target (evaluation; no tex: in place)
+    VkExecTarget sun;                    // contact: the half-resolution lighting target whose alpha is sun visibility
+                                         // (no img: none in this frame)
+    VkExecTarget encl;                   // contact: the game's enclosure cube (vk_contact.c is_enclosure; no img: none)
     float pc[16];                        // the march's push constants
 } VkExecJob;
 
@@ -85,6 +91,7 @@ struct VkExecDraw;   // vk_exec_draw.c: the memos and command buffer state of on
 // next, as in MacNativeGames' and LAS Recomp's replays. The "per command buffer" fields are reset by vk_exec_record.
 // The fields from rt up to views are that queue state (VK_EXEC_STATE_BEGIN/END); the rest belongs to the context that
 // records with it.
+#define VK_FBL_MAX 9   // images in the feedback layout at one time (a pass attaches 9 at most)
 typedef struct VkExec {
     // ---- per command buffer
     VkCommandBuffer cb;                  // being recorded
@@ -155,8 +162,8 @@ typedef struct VkExec {
     // Feedback loops (vk.h VkCtx.feedback, vk_exec_draw.c feedback_prepare). Learned targets are attached in
     // ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT; they stay in it across consecutive passes and go back to GENERAL at the next
     // full barrier that is not a pass begin.
-    VkImage fbl_img[9];                  // images in the feedback layout now
-    VkImageAspectFlags fbl_aspect[9];
+    VkImage fbl_img[VK_FBL_MAX];         // images in the feedback layout now
+    VkImageAspectFlags fbl_aspect[VK_FBL_MAX];
     int nfbl;
     uint32_t fbl_mask;                   // attachments of the open pass in that layout: bit i colour i, bit 8 depth
     uint32_t fb_dirty;                   // attachments of the open pass written by a draw or clear since the pass began
@@ -198,6 +205,15 @@ typedef struct VkExec {
     const uint32_t *wpos;                // the positions of the draws and dispatches among those ops (vk_exec_draw_writes)
     uint32_t wpos_i, wpos_end;           // the next of them, and the end of the chunk's
     uint32_t pos;                        // ops of the submission up to and with it (the scan's too)
+    // The full barrier names its images (vk_exec.c barrier_to, TOTK_BAR_IMG): wr_img are the attachments of
+    // the pass begun since the last full barrier; rec_light counts the commands recorded in that pass (rec_pass0:
+    // `recorded` at its begin). When nothing else was recorded since the barrier, only those images were written.
+    VkImage wr_img[9];
+    VkImageAspectFlags wr_asp[9];
+    int nwr, rec_pass0, rec_light;
+    uint32_t wr_clear;                   // bit i: wr_img[i] was written by a whole-image clear, not as an attachment
+    uint8_t fb_nondraw;                  // an in-pass clear wrote an attachment since the last feedback barrier of a draw
+                                         // (vk_exec_draw.c terrain_chain)
 } VkExec;
 
 #define VK_EXEC_STATE_BEGIN offsetof(VkExec, rt)
@@ -211,11 +227,16 @@ void vk_exec_pass_end(VkExec *ex);
 // Full memory barrier (all commands, all memory); ends the open pass first. Copies and dispatches order themselves with
 // it. Skipped when nothing was recorded since the last one.
 void vk_exec_barrier(VkExec *ex);
+// vk_exec_barrier_keep (TOTK_FB_KEEP): the same barrier, but the images in the feedback layout stay in it,
+// all but `out` (VK_NULL_HANDLE: none), which the caller uses in GENERAL next.
+void vk_exec_barrier_keep(VkExec *ex, VkImage out);
+int vk_exec_bar_img(void);   // TOTK_BAR_IMG is on (or "ab"): the draws note storage writes for barrier_to
 int vk_exec_barrier_merge_on(void);   // TOTK_BARRIER_MERGE, read once (vk_exec.c barrier_merges)
 // UpdateUniformBuffer overlays (vk_exec_draw.c): the copies into the real buffers that updates inside a pass left for
 // the next barrier (barrier_to records them first), and a GPU write of another kind into [addr, addr+n) of this
 // submission (a copy, a fill, a storage write), which retires the overlays it touches.
 void vk_exec_ub_flush(VkExec *ex);
+int vk_exec_ub_pending(const VkExec *ex);   // overlaid updates of ex's submission wait for their copies
 void vk_exec_ub_foreign(VkExec *ex, uint64_t addr, uint64_t n);
 void vk_exec_ub_perf(void);
 // vk_texture.c (TOTK_TEX_ALIAS): commands that must run at the replay's current position. vk_exec_inline_begin returns
@@ -239,6 +260,9 @@ int vk_exec_draw_samples(VkExec *ex, const GfxShader *fs, const VkTexImage *img)
 // The recording threads of the chunked replay as this run read TOTK_REPLAY_WORKERS (0 off), -1 before the first
 // submission read it (the settings menu shows it).
 int vk_exec_replay_workers(void);
+// The recording threads TOTK_REPLAY_WORKERS asks for, its unset default (3/8 of the logical processors) resolved; readable
+// before the first submission (nvn_api_cmd.c call_on).
+int vk_exec_replay_workers_wanted(void);
 // vk_exec_draw.c, for the state scan of a chunked replay: the storage ranges the shaders of a draw (dispatch 0) or a
 // dispatch at state s write, as {address, size} into out; their count, or -1 when there are more than max or a stage's
 // shader is not known yet (no context has translated it). Reads uniform blocks through s->upd like a chunk.
@@ -283,6 +307,9 @@ void vk_dump_draw(VkExec *ex, const VkPipeState *s, VkPipeline p, const VkPipeIn
 void vk_dump_dispatch(VkExec *ex, const GfxShader *cs, VkPipeline p, const VkPipeInfo *info, const p_dispatch *d);
 void vk_dump_copy(VkExec *ex, uint32_t op, const void *payload);   // before a copy or texture clear is replayed
 void vk_dump_present(uint64_t frame);    // vk_be_present: waits for the dump frame's copies and closes the logs
+void vk_dump_freeze(uint64_t frame);     // flight's freeze trigger: aim the dump at that frame (TOTK_DUMP=auto)
+void vk_dump_probe(VkExec *ex);         // TOTK_DUMP_PROBE: read a patch of the named image at the start of every frame
+void vk_dump_probe_clear(const void *mem, const char *what, const float v[4]);   // the probe names that image: say who clears it
 
 // c0, the NVN driver constant bank of one stage (vk_exec_draw.c; TOTK_FIX_C0=0 binds zeros instead): bank is
 // VK_C0_BYTES, stage an NVN stage (0 vertex, 1 fragment, 5 compute), ssbo and ubo the 16 bound slots of that stage.

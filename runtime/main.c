@@ -29,8 +29,10 @@
 #include <string.h>
 
 #include "cfg.h"
+#include "fs.h"
 #include "host.h"
 #include "layout.h"
+#include "loadwin.h"
 #include "platform/platform.h"
 #include "sha256.h"
 
@@ -45,7 +47,7 @@ unsigned rt_trace;
 // (TOTK_TRACE can write that much). Lines from before log_open wait in a static buffer: mem_init runs first so that
 // nothing else lands in the guest address space, and an earlier open would put the CRT's heap there.
 #define LOG_KEEP 5
-#define LOG_CAP (64ull << 20)
+#define LOG_CAP (192ull << 20)   // DSH 2026-11-22: a probe run writes about 25 MB and the 64 MiB cap cut it short
 enum { LOG_EARLY, LOG_FILE, LOG_OFF };
 static int g_log_state;
 static PlatAppend *g_log_file;
@@ -56,6 +58,7 @@ static uint64_t g_log_bytes;
 
 void rt_log_raw(const char *p, size_t n) {
     fwrite(p, 1, n, stderr);
+    if (lw_taking_log) lw_log(p, n);   // the loading window's Details view (loadwin.c)
     int state = __atomic_load_n(&g_log_state, __ATOMIC_ACQUIRE);
     if (state == LOG_EARLY) {
         size_t at = __atomic_fetch_add(&g_log_early_n, n, __ATOMIC_RELAXED);
@@ -419,9 +422,11 @@ static void crash_handler(const PlatCrash *x) {
     }
     crash_memory(x, c);
     crash_compound_shape(c);
+    fs_crash_report();   // a mod's file that did not open or load often comes before the crash it causes
     kern_free_cores_note();
     gfx_crash_log();
     fflush(stderr);
+    lw_fatal(NULL);   // a crash before the game window: the loading window shows it until the player closes it
     plat_exit_hard(71);   // the log file got each line when it was written (plat_append_write): none is lost
 }
 
@@ -769,6 +774,10 @@ int main(int argc, char **argv) {
     }
     if (cfg.shot && !cfg.seconds) return usage(argv[0]);
     if (cfg.seconds && mode) return usage(argv[0]);
+    if (!mode) {   // the loading window (loadwin.c), with the lines logged so far
+        size_t early_n = g_log_early_n < sizeof g_log_early ? g_log_early_n : sizeof g_log_early;
+        lw_start(g_log_early, early_n);
+    }
     log_open(!mode);
     if (huge_text)
         rt_log("text: %.0f MiB of code moved to memory asking for 2 MiB pages; the process has %.0f MiB in such pages "

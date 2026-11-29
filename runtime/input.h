@@ -6,9 +6,13 @@
 // Down=15) and the stick directions (StickLLeft..Down 16-19, StickRLeft..Down 20-23, derived from the sticks).
 // Sticks are -32767..32767, up is +y. TOTK_INPUT=none reports no input. Callable from any thread.
 void input_poll(uint64_t *buttons, int32_t *lx, int32_t *ly, int32_t *rx, int32_t *ry);
+void input_poll_game(void);   // before the game's own input_poll: the gamepad thread aims an update at the next one
+int input_pad_threaded(void);   // pad_thread: the gamepad thread updates SDL's gamepads, and the axis events are off
 // 1 when keyboard and mouse are the device the player used last, 0 when the gamepad is: what is shown for pointing
 // (menu_cursor.c shows the pointer in the game's menus only for the keyboard and mouse)
 int input_kbm_last(void);
+// Finalize held recording segments and close the file before normal shutdown; safe to call more than once.
+void input_record_save(void);
 // Direct mouse input is consumed by the game's camera-input update, after its stick response. While that update
 // accepts camera input, the HID right stick contains only the controller and keyboard. Selectors route mouse input
 // separately: a persistent radial cursor for the ability wheel, discrete steps for horizontal quick lists.
@@ -91,9 +95,25 @@ void input_menu(int open);
 // of the combo, sticks are lx, ly, rx, ry. Returns 1 in the poll where the combo goes down (toggle the menu once).
 int input_menu_gate(int *held, int menu_open, uint64_t *buttons, int32_t sticks[4]);
 int input_overlay_gate(int *held, uint64_t *buttons);   // L3+R3: 1 in the poll both go down
+// A gamepad combo setting: buttons by position joined with '+' (guide+south: Home and the bottom face button, the
+// pad: names of the bind_ lines plus guide or home). Bit p is PAD_* p, bit PAD_COUNT the Home button; 0 for an empty
+// value or one with a name that is no button, which logs a line naming env.
+uint32_t input_pad_combo(const char *env, const char *s);
 int input_pad_read(uint64_t *buttons, int32_t *lx, int32_t *ly);
 // The gamepad layout in effect (PAD_LAYOUT_*, input_map.h; TOTK_PAD_LAYOUT, live); -1 without a gamepad. Any thread.
 int input_pad_layout(void);
+
+// Free camera (freecam.c). input.c steps it with TOTK_FREECAM_PAD and, while it moves, hands it the gamepad and gives
+// the game none: sticks -1..1 with up +y after the dead zone, triggers 0..1; each L or R press is one speed click.
+// Locked, the view stays and the game gets the input.
+typedef struct { float lx, ly, rx, ry, lt, rt; } FreecamPad;
+enum { FREECAM_OFF, FREECAM_MOVE, FREECAM_LOCK };
+int freecam_available(void);   // game 1.4.3 with the freecam patch set on
+int freecam_state(void);       // FREECAM_*
+void freecam_cycle(void);      // off, move, lock, off; logs; input thread
+void freecam_pad(const FreecamPad *p);
+void freecam_speed_click(int faster);   // R (1) doubles the speed, L (0) halves it
+void freecam_mouse(double right_deg, double down_deg);   // a turn from the mouse, added at the next step
 // How far the open gamepad's left (pct[0]) and right (pct[1]) sticks are from the centre now, in percent of full
 // deflection, before the dead zone: the menu shows it on the dead zone rows, so a drifting stick's resting value can be
 // read off. 0 (and both 0) without a connected gamepad. Any thread.
@@ -130,13 +150,13 @@ uint16_t rumble_motor(float a, float curve, float strength);
 // TOTK_RUMBLE_TRIGGERS=1: input_rumble also drives the impulse triggers (Xbox) with the high motor's value.
 int input_rumble_triggers_enabled(void);
 
-// Motion (TOTK_MOTION=0 turns it off, live). input_motion_start starts the sensor thread once: every 4 ms it reads the
-// gamepad's gyro and accelerometer (when it has them) and feeds motion_global(). Callable from any thread.
+// Motion (TOTK_MOTION=0 turns it off, live). After input_motion_start the gamepad thread (input.c pad_main) reads the
+// gamepad's gyro and accelerometer (when it has them) every 4 ms and feeds motion_global(). Callable from any thread.
 void input_motion_start(void);
 // TOTK_MOTION is not "0" (a live setting: read again when cfg_version changes). Off: the sensor reads at rest.
 int input_motion_enabled(void);
-// The Controls tab's Calibrate gyro row: start a bias measurement on the open gamepad (starts the sensor thread when
-// the game has not yet). Callable from any thread.
+// The Controls tab's Calibrate gyro row: start a bias measurement on the open gamepad (the sensors are read from then on
+// when the game has not asked for them yet). Callable from any thread.
 void input_motion_calibrate(void);
 // What the Calibrate gyro row shows (MOTION_CALIB_*): NONE no bias for this controller, COLLECTING, DONE a bias in
 // effect (measured in this run or loaded from totk.ini), FAILED the last attempt got no samples and no bias is in

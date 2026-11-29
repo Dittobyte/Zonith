@@ -49,8 +49,14 @@ uint64_t nvn_new_serial(void);                             // next tex_t / prog_
 // that assumption too early.
 void nvn_sync_ahead_present(void);
 uint64_t nvn_sync_ahead_guard(void);
-int nvn_sync_ahead_on(void);   // 1 when the frame-ahead wait is in effect: TOTK_SYNC_AHEAD on and not refused (no shadow storage, no known wait site)
+int nvn_sync_ahead_on(void);   // 1 when the frame-ahead wait is in effect: TOTK_SYNC_AHEAD=1 and a wait site known for this version
+// vk_exec_xfer.c, TOTK_SYNC_AHEAD: at the game's frame wait the newest timestamp written becomes the bound; the value
+// the game reads for the timestamp t of the report at addr (t, or the bound for a report its frame wait did not cover)
+void vk_counter_frame(void);
+uint64_t vk_counter_timestamp(uint64_t addr, uint64_t t);
+void vk_counter_log(void);   // the run total, once (gfx_exit_log)
 int vk_mem_shadow_on(void);   // vk_memory.c: 1 with shadow storage on (valid once the Vulkan back end is up)
+int vk_mem_mirror_on(void);   // vk_memory.c: 1 when pools used as buffers get VRAM mirrors (memory = mirror or auto on a discrete GPU)
 void vk_mem_shadow_fence(void);   // vk_memory.c: returns once every shadow sync that read the old guard is done
 // vk_memory.c: the game is about to read [addr, addr+size) of pool storage; waits for a GPU write into it that the game
 // was told is done, unless the range still holds the result of the write before
@@ -66,6 +72,10 @@ void nvn_submit_prepare(const uint64_t *handles, int n);   // weak no-op; the co
 // Asynchronous replay: as nvn_submit_prepare, writing the handles to replay to out (a clone where a still queued
 // submission uses the same recording with other deferred binds)
 void nvn_submit_prepare_async(const uint64_t *handles, uint64_t *out, int n);
+// After the back end took a submission as fence value `fence`: every sync an OP_FENCE_SYNC of the game's handles names
+// is fenced at that value. Returns at once while no recording ever held the op (the game records none; mod plugins do).
+void nvn_submit_fence_syncs(const uint64_t *handles, int n, uint64_t fence);
+void nvn_sync_fence(sync_t *s, uint64_t fence);            // nvn_api_core.c: an initialized sync now waits for fence
 int gfx_replay_async(void);                                // 1: the back end replays submissions on its own thread
 uint64_t gfx_replayed_submits(void);                       // newest submit number (nvn_submit_count) replayed
 #define NVN_HANDLE_TEX(h) ((int)((h) & 0xfffff))           // combined texture handle = texture id | sampler id << 20
@@ -86,8 +96,9 @@ uint64_t nvn_tex_view_offset(const tex_t *t, const view_t *v);
 
 // ---- nvn_api_cmd.c, nvn_ext.c: command buffers and their replay contract
 // A command handle (what QueueSubmitCommands receives) points at a host copy of one recording: a flat sequence of
-// 8-byte-aligned records {op_hdr, payload}, OP_BEGIN first and OP_END last. Called recordings are inlined, so a copy
-// holds no OP_CALL or OP_JUMP. Texture pointers in payloads (p_set_rt, p_copy_b2t, p_copy_t2t, p_clear_tex) are
+// 8-byte-aligned records {op_hdr, payload}, OP_BEGIN first and OP_END last. A called recording is inlined, or with
+// TOTK_NVN_CALL a large one is named by an OP_CALL record (p_jump.target: its handle; it lives as long as a record
+// names it), which every reader of a copy follows. A copy holds no OP_JUMP. Texture pointers in payloads (p_set_rt, p_copy_b2t, p_copy_t2t, p_clear_tex) are
 // immutable host copies ("pins"), one per tex_t.serial, that live while a recording copy names them and a while after
 // (nvn_pins_sweep). Deferred binds (p_bind_handles.src != 0) hold the
 // handles read at submit (nvn_submit_prepare). Payloads of the ops nvn_obj.h does not define:
@@ -104,6 +115,9 @@ typedef struct { int32_t prim, itype; uint64_t ibuf, ind; } p_draw_idx_ind;
 typedef struct { uint64_t ind, caller; } p_dispatch_ind;   // OP_DISPATCH_IND: ind = GPU address of the 3 group counts
 // OP_CLEAR_BUF: size bytes at addr filled with the 32-bit value in GPU order (ClearBuffer; ReportValue is a 4-byte one)
 typedef struct { uint64_t addr, size; uint32_t value, pad; } p_clear_buf;
+// OP_FENCE_SYNC: CommandBufferFenceSync. The front end, not the replay, signals the sync: at the submit that carries
+// the record it gets that submit's fence value (nvn_submit_fence_syncs). Every replay skips the record.
+typedef struct { sync_t *sync; } p_fence_sync;
 _Static_assert(sizeof(p_signal_event) == 16 && sizeof(p_report_counter) == 16 && sizeof(p_copy_b2b) == 24 &&
                sizeof(p_update_ub) == 16, "op payload layouts of hle_nvn.c");
 static inline const op_hdr *nvn_op_first(uint64_t handle) { return (const op_hdr *)(uintptr_t)handle; }   // OP_BEGIN

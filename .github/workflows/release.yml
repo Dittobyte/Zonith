@@ -113,7 +113,8 @@ jobs:
       - name: Packages
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y -q make pkg-config xvfb xauth fonts-dejavu-core file desktop-file-utils
+          # libpulse0 and libdecor-0-0: the bundle check needs the libraries a player's system provides (check.libraries_missing)
+          sudo apt-get install -y -q make pkg-config xvfb xauth fonts-dejavu-core file desktop-file-utils libpulse0 libdecor-0-0
           python -m venv .venv && .venv/bin/pip -q install pillow lz4
       - name: Reference checkouts
         run: sh tools/fetch_refs.sh

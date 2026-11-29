@@ -1217,13 +1217,80 @@ site qstamp  main 6e1324 540000c1 540000c8            # b.ne 0x6e133c -> b.hi 0x
 # the game's own call at start, so a DLSS mode can change while the game runs.
 hook main 585bd0
 
-# Sound command lists above 200 fps (issue #337): as in patches-v121.txt. The audio thread's check of the command ring
-# is main+0x148aec, which wants x8 = the engine (as 0x148ae0 loads it from [x19]); after a list the site goes back to
-# it instead of on to 0x148b14, with the two instructions the game itself has at 0x149700. Measured on 1.4.3 at
-# fps_limit 240, same save and input script: sound in 2 of 118 s with the set off, in 110 of 119 s with it on.
+# Sound command lists above 200 updates a second (issue #337): as in patches-v121.txt, which also says when the game's
+# guard fires. The audio thread's check of the command ring is main+0x148aec, which wants x8 = the engine (as 0x148ae0
+# loads it from [x19]); after a list the site goes back to it instead of on to 0x148b14, with the two instructions the
+# game itself has at 0x149700. Measured on 1.4.3 at fps_limit 240 (Linux, PipeWire), same save and input script, seconds
+# with sound in the mix: without a device 3 of 119 with the set off and 113 of 120 with it on; with a device 111 of 119
+# with the set off; with the game's stream paused for 5 s from outside at 240 fps, in 60 s runs, 3 of 59 with the set
+# off (silent from the pause on) and 51 of 59 with it on; a pause of 2 s with the set off, 4 of 59.
 set audiodrain TOTK_AUDIO_DRAIN_FIX 1
 site audiodrain main 149244 17fffe34 f9400268 17fffe2a   # b 0x148b14 -> ldr x8, [x19]; b 0x148aec
 
+# Tenbez Shrine launchers (issue #1215). The two DgnObj_BoxShutter_4x4x4 that throw the stone ball across the room move
+# 3 m at Speed (1.0 m per 30 Hz frame, 30 m/s): their AI (AI/ShutterFence.root.ainb) advances the target by Speed *
+# frame ratio each frame and sets the kinematic body's velocity to reach it. The shorter the frame, the slower the ball
+# leaves. Measured on the flight's apex (the ball rests at y = -4.42): 6.33 at 30 fps, 6.11 at 45, 6.00 at 60, 5.79 at
+# 90, 5.61 at 120. Below about 6.1 the ball lands more and more often on the rim of the receiving launcher instead
+# of its seat, and the next shots juggle it there or knock it into the pit. The data suggest Nintendo tuned this by
+# hand for a 60 fps build ("Ounce", which looks like the Switch 2): in
+# the shrine's map both actors carry SpeedForOunce = 1.01 and shouldUseOunceSpeed, read by the node
+# QueryBlackboardGetF32FromActorForOunce (also in AI/ShutterFence_WithVibration.root.ainb of the
+# FldObj_RuinStoneWall_A_20/30_Shutter walls, where the flag is never set). The Switch build of the node ignores the
+# pair: its evaluation (main+0x25e557c) looks up the base key alone. With 1.01 the apex is 6.20 at 60 fps, but 5.96 at 90 and
+# 5.81 at 120, so the site scales by the frame instead. It is where the evaluation loads the value: when the node's
+# shouldUseOunceKey input (+0x58) is true, the value is multiplied by 1 + 0.065 * (1 - ratio)^2, ratio being the time
+# object's +0x38 (the frame in 30 Hz frames; [[main+0x3ad27c8] + 0xc8], the object the set bounce reads) clamped to
+# 0..1. That is 1.016 at 60 fps and 1.037 at 120, and exactly 1 at 30 fps and below. Measured apex with it: 6.25 at
+# 45 fps, 6.33 at 60, 6.23 at 90, 6.33 at 120, 6.35 at 144. Every other user of the node has the input false and gets
+# its value unchanged. x9, x10 and s1-s4 are free: after the site the function only moves x19 to x0, restores the
+# saved registers and tail-calls the output setter (main+0xb9b818), which reads x0 and s0. Its own switch,
+# shutter_fix (TOTK_SHUTTER_FIX); 0 runs the game's instruction.
+set shutter  TOTK_SHUTTER_FIX    1
+site shutter main 25e55d0 bc605900 bc605900 f9402ea9 927ef529 39400129 1e230123 b000a76a f943e54a f940654a bd403941 1e2e1002 1e213841 2f00e404 1e246821 1e227821 1e210821 5283d709 72a7b0a9 1e270124 1e240821 1e230821 1f010000
+#   ldr s0, [x8, w0, uxtw #2]; ldr x9, [x21, #0x58]; and x9, x9, #~3; ldrb w9, [x9]; ucvtf s3, w9 (the input, 0 or 1);
+#   adrp x10, main+0x3ad2000; ldr x10, [x10, #0x7c8]; ldr x10, [x10, #0xc8]; ldr s1, [x10, #0x38] (ratio);
+#   fmov s2, #1.0; fsub s1, s2, s1; movi d4, #0; fmaxnm s1, s1, s4; fminnm s1, s1, s2; fmul s1, s1, s1;
+#   mov w9, #0x1eb8; movk w9, #0x3d85, lsl #16; fmov s4, w9 (0.065); fmul s1, s1, s4; fmul s1, s1, s3;
+#   fmadd s0, s0, s1, s0
+
+# Free camera (runtime/freecam.c freecam_hook, page +0xf50). The camera component update (main+0x628460, the routine of
+# the first fov and aspect sites) copies the component's eye, target and up into its sead camera; every path to that
+# copy runs this load of the component's link first. The hook performs the load and, while the free camera is on,
+# writes the component's one-shot eye and target overrides (+0x180, +0x198). The function saves x30 in its prologue, so
+# the bl's link write is harmless. Off by default (freecam_patch, the Free camera row of the Controls tab, read at start):
+# with it off the site runs the game's load and nothing else. It sits at the end of the table, so the sets before it
+# keep their numbers.
+set freecam  TOTK_FREECAM_PATCH  0
+site freecam main 6286d4 f9400e68 94d2de1f   # ldr x8, [x19, #0x18]
+
+# Thunderstorm lightning (issue #1287). While the current weather type has IsThunder (main+0x62a40c), the world
+# manager's lightning update (main+0x62aac4, called once per frame from main+0x62a310) runs a state machine whose times
+# advance by the world's frame step: near strikes for 150 to 450 units (state 1), a phase main+0x21c34d0 ends (2), 30
+# and 240 units without (3, 4), then 1 again; 5 takes over from 1 when main+0x21d2930 returns false and leads back to 0.
+# On top of it the update draws, each update, a random number in [0, 1) for each of three fixed chances: 0.013333 in
+# every state but 0 for a distant bolt (bit 0 of its +8 flags, which main+0x58b4d8 hands to the environment, where
+# main+0x69fb98 starts the effect Far_Lightning 2000 m from the camera along its view, picked by main+0x21c3940), 0.01
+# in state 1 to pick a near strike (a point 90 m ahead of the camera, main+0x21c4c74, struck by main+0x21c3a6c once 90
+# units of frame step pass without another pick) and 0.01 in states 1 and 5 for bit 3, which sets the environment
+# input's flag +0x2e4 as a near strike does (main+0x58b4fc). Counted in one storm with a local build that logs each
+# draw that succeeds: with the set off 22 distant bolts a minute at 30 fps, 52 at 60 and 94 to 96 at 120, each one a
+# Far_Lightning effect, and bit 3 19, 34 and 64 to 80 times a minute of state 1. Near strikes stayed at 14 to 18 in
+# 205 s at every rate: state 1 lets its last pick strike in state 2, where nothing is drawn, and state 2 ends with a
+# strike of its own, so the picks that start the countdown again at high frame rates change little. Each site
+# multiplies the chance it loads by the frame ratio, time object +0x38 ([[main+0x3ad27c8] + 0xc8], as the sets bounce
+# and shutter read it), at most 1: above 30 fps the rates per second of 30 fps (counted: 26, 27 and 20 to 24 distant
+# bolts a minute at 30, 60 and 120 fps, bit 3 12 to 17 times a minute of state 1), and at 30 fps and below the game's
+# own chances. After each site x10 and the two scratch registers (s3 and s4 at the first,
+# where s2 is the chance; s2 and s3 at the others) are written, or a call comes, before any read; at the second the
+# chance is s9, which the prologue saves and both draws of state 1 compare with. Its own switch, lightning_fix
+# (TOTK_LIGHTNING_FIX); 0 runs the game's loads.
+set lightning TOTK_LIGHTNING_FIX 1
+site lightning main 62b1fc bd472d02 bd472d02 f001a52a f943e54a f940654a bd403943 1e2e1004 1e247863 1e230842   # ldr s2, [x8, #0x72c] (0.013333)
+site lightning main 62b3d8 bd4ccd09 bd4ccd09 f001a52a f943e54a f940654a bd403942 1e2e1003 1e237842 1e220929   # ldr s9, [x8, #0xccc] (0.01)
+site lightning main 62b51c bd4ccd01 bd4ccd01 f001a52a f943e54a f940654a bd403942 1e2e1003 1e237842 1e220821   # ldr s1, [x8, #0xccc] (0.01)
+#   each: the game's load; adrp x10, main+0x3ad2000; ldr x10, [x10, #0x7c8]; ldr x10, [x10, #0xc8];
+#   ldr s3 (s2), [x10, #0x38] (ratio); fmov s4 (s3), #1.0; fminnm (ratio, 1.0); fmul (chance * ratio)
 # Interval hold. The present-interval controller (main+0x2db174, the set fps60 above) raises the interval to 2 when
 # the measured frame does not fit one 60 Hz tick and lowers it again seconds later. The pacer and the real-time step
 # ignore the interval (nvn_api_obj.c present_period), but at interval 2 the game itself waits inside its frame and

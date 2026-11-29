@@ -25,6 +25,7 @@
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
 #include <sys/un.h>
@@ -529,7 +530,19 @@ void plat_sleep_ms(uint32_t ms) {
 #define LK_W 0x80000000u
 #define LK_S 0x40000000u
 #define LK_R 0x3fffffffu
-#define LK_SPINS 64
+// 64 pauses (about 1-2 us on Zen 2) were shorter than most holds of the kernel lock G, so a thread woken
+// by a holder of G (kernel.c wake: the signal is sent with G held) slept again on G at once: two OS wake-ups per
+// guest wake. 512 pauses cover a typical hold; a longer hold still ends in the futex sleep.
+#define LK_SPINS 512
+// plat_lock_spins_thread(n): the calling thread pauses n times before it sleeps on any lock (0: the
+// default). For a thread that limits the frame (the replay): the holders of its locks hold them for less than a wake
+// from a futex sleep takes.
+static __thread int lk_spins_tl;
+void plat_lock_spins_thread(int n) { lk_spins_tl = n; }
+static inline int lk_spins(void) {
+    if (__builtin_expect(lk_spins_tl != 0, 0)) return lk_spins_tl;
+    return LK_SPINS;
+}
 
 static long futex(volatile uint32_t *w, int op, uint32_t val, const struct timespec *ts) {
     return syscall(SYS_futex, w, op | FUTEX_PRIVATE_FLAG, val, ts, NULL, 0);
@@ -566,7 +579,7 @@ void plat_mutex_lock(PlatMutex *m) {
             if (__atomic_compare_exchange_n(w, &s, s | LK_W, 1, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
             continue;
         }
-        if (spin < LK_SPINS) plat_pause();
+        if (spin < lk_spins()) plat_pause();
         else lk_sleep(w, s);
     }
 }
@@ -593,7 +606,7 @@ void plat_mutex_lock_shared(PlatMutex *m) {
             if (__atomic_compare_exchange_n(w, &s, s + 1, 1, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
             continue;
         }
-        if (spin < LK_SPINS) plat_pause();
+        if (spin < lk_spins()) plat_pause();
         else lk_sleep(w, s);
     }
 }
@@ -610,6 +623,11 @@ void plat_mutex_unlock_shared(PlatMutex *m) {
 // while the count says someone waits: both sides' first operation is a full barrier, so either the waiter sees the new
 // sequence or the signaller sees the waiter. The kernel (kernel.c core_grant, wake) signals threads that are mostly
 // still spinning for their core rather than sleeping, and each futex wake is a system call.
+
+// The second 32 bits count the waiters between their sequence read and their return from the futex. A
+// signal or broadcast that finds none makes no futex call (the kernel's waits poll first, kspin, so most signals
+// found nobody asleep and still paid a system call with G held). Both sides use sequentially consistent operations
+// (Dekker): either the signaller sees the count, or the waiter reads the new sequence and does not sleep on the old.
 
 static inline volatile uint32_t *cv(PlatCond *c) { return (volatile uint32_t *)&c->p; }
 static inline volatile uint32_t *cvn(PlatCond *c) { return (volatile uint32_t *)&c->p + 1; }
@@ -872,9 +890,13 @@ int plat_mem_reserve(uint64_t addr, uint64_t n, int watch) {
     if (p != MAP_FAILED && !ok) munmap(p, n);   // a kernel without MAP_FIXED_NOREPLACE put it elsewhere
     if (ok) {
         ps_set(addr, n, PS_RESERVED);
-        // Transparent huge pages would populate (and count as written) 2 MiB at the first write of one page; writes are
-        // tracked per 4 KiB page, as on Windows.
-        if (watch) madvise(p, n, MADV_NOHUGEPAGE);
+        // Transparent huge pages over the watched blocks too (TOTK_HEAP_THP=0: off, 4 KiB pages as before). The game
+        // code's loads spread over the heap and missed the TLB (Steam Deck: about 6 M page walks a second); with huge
+        // pages the frame took 2.9% less (4 pairs of runs) for about 190 MiB more memory. Write tracking stays correct:
+        // the asynchronous write protection splits a huge page that is protected in part, and the written pages per
+        // query and the shadow uploads did not grow.
+        const char *thp = getenv("TOTK_HEAP_THP");
+        if (watch) madvise(p, n, thp && *thp == '0' ? MADV_NOHUGEPAGE : MADV_HUGEPAGE);
         struct uffdio_register reg = {.range = {addr, n}, .mode = UFFDIO_REGISTER_MODE_WP};
         if (watch && ww_fd >= 0 && ioctl(ww_fd, UFFDIO_REGISTER, &reg))
             fprintf(stderr, "platform: write watch over %#llx+%#llx failed (%s)\n", (unsigned long long)addr,
@@ -920,9 +942,40 @@ int plat_mem_state(uint64_t addr, uint64_t limit, uint64_t *end) {
     return v == PS_FREE ? PLAT_MEM_FREE : v == PS_RESERVED ? PLAT_MEM_RESERVED : v - PS_NONE;
 }
 
+// The write watch over given ranges only (memory.c mem_watch_*). plat_mem_watch_ranges(addr, n) takes the
+// watch off a whole reservation; plat_mem_watch(addr, n, 1) puts it on a page range again and protects its pages, so
+// every write after the call is reported; plat_mem_watch(addr, n, 0) takes it off, and the pages are then written
+// without a fault and no query reports them. A query over a range with unwatched parts skips those parts
+// (PAGEMAP_SCAN without PM_SCAN_CHECK_WPASYNC skips a mapping that is not registered). 0 when not possible.
+#ifndef UFFDIO_WRITEPROTECT_MODE_WP
+#define UFFDIO_WRITEPROTECT_MODE_WP ((__u64)1 << 0)
+#endif
+static int ww_ranges;   // ranges mode: queries do not ask for the registration check
+
+int plat_mem_watch_ranges(uint64_t addr, uint64_t n) {
+    if (ww_fd < 0) return 0;
+    struct uffdio_range r = {addr, n};
+    if (ioctl(ww_fd, UFFDIO_UNREGISTER, &r)) return 0;
+    __atomic_store_n(&ww_ranges, 1, __ATOMIC_RELEASE);
+    return 1;
+}
+
+int plat_mem_watch(uint64_t addr, uint64_t n, int on) {
+    if (ww_fd < 0) return 0;
+    if (!on) {
+        struct uffdio_range r = {addr, n};
+        return !ioctl(ww_fd, UFFDIO_UNREGISTER, &r);
+    }
+    struct uffdio_register reg = {.range = {addr, n}, .mode = UFFDIO_REGISTER_MODE_WP};
+    if (ioctl(ww_fd, UFFDIO_REGISTER, &reg)) return 0;
+    struct uffdio_writeprotect wp = {.range = {addr, n}, .mode = UFFDIO_WRITEPROTECT_MODE_WP};
+    return !ioctl(ww_fd, UFFDIO_WRITEPROTECT, &wp);
+}
+
 uint64_t plat_mem_written(uint64_t addr, uint64_t n, uint64_t *pages, uint64_t max, int reset) {
     if (!max || !n) return 0;
     if (ww_fd < 0) return UINT64_MAX;
+    int check = __atomic_load_n(&ww_ranges, __ATOMIC_RELAXED) ? 0 : PM_SCAN_CHECK_WPASYNC;
     struct page_region r[256];
     uint64_t got = 0;
     for (uint64_t at = addr, end = addr + n; at < end && got < max;) {
@@ -930,7 +983,7 @@ uint64_t plat_mem_written(uint64_t addr, uint64_t n, uint64_t *pages, uint64_t m
         // zero page. A page never touched since its commit has no protection marker either and counts as written to
         // the kernel; a read maps the zero page there. Neither is a write, as on Windows.
         struct pm_scan_arg arg = {.size = sizeof arg,
-                                  .flags = reset ? PM_SCAN_WP_MATCHING | PM_SCAN_CHECK_WPASYNC : 0,
+                                  .flags = reset ? PM_SCAN_WP_MATCHING | check : 0,
                                   .start = at, .end = end, .vec = (uint64_t)(uintptr_t)r, .vec_len = 256,
                                   .max_pages = max - got,
                                   .category_inverted = PAGE_IS_PFNZERO,
@@ -999,6 +1052,8 @@ void plat_mem_fault_hook(int (*fn)(uint64_t addr)) {
     fault_hook = fn;
     fault_install();
 }
+
+void plat_mem_fault_reads(int on) { (void)on; }
 
 void plat_crash_hook(void (*fn)(const PlatCrash *c)) {
     crash_fn = fn;
@@ -1151,6 +1206,20 @@ void plat_fs_sync_dir(const char *path) {
 void plat_fs_busy_reason(const char *dir, char *out, size_t cap) {
     (void)dir;
     if (cap) *out = 0;
+}
+
+int plat_fs_space(const char *path, uint64_t *free_bytes, uint64_t *total_bytes) {
+    struct statvfs v;
+    if (statvfs(path, &v)) return 0;
+    *free_bytes = (uint64_t)v.f_bavail * v.f_frsize, *total_bytes = (uint64_t)v.f_blocks * v.f_frsize;
+    return 1;
+}
+
+int plat_fs_mtime(const char *path, int64_t *posix_seconds) {
+    struct stat st;
+    if (stat(path, &st)) return 0;
+    *posix_seconds = (int64_t)st.st_mtim.tv_sec;
+    return 1;
 }
 
 int plat_fs_list(const char *dir, int (*cb)(const char *name, int kind, uint64_t size, void *ctx), void *ctx) {
@@ -1613,12 +1682,19 @@ int plat_run_self(const char *env_name, const char *env_value, char *out, size_t
     if (!argc || !plat_exe_path(exe, sizeof exe)) return -1;
     int p[2];
     if (pipe2(p, O_CLOEXEC)) return -1;
+    // Only the parent's read end is nonblocking: changing the child's writer would make large writes fail.
+    int flags = fcntl(p[0], F_GETFL);
+    if (flags < 0 || fcntl(p[0], F_SETFL, flags | O_NONBLOCK)) {
+        close(p[0]), close(p[1]);
+        return -1;
+    }
     posix_spawn_file_actions_t fa;
     posix_spawn_file_actions_init(&fa);
     posix_spawn_file_actions_adddup2(&fa, p[1], 1);
     posix_spawn_file_actions_adddup2(&fa, p[1], 2);
     setenv(env_name, env_value, 1);
     pid_t pid;
+    uint64_t deadline = timeout_ms ? plat_now_ns() + (uint64_t)timeout_ms * 1000000u : 0;
     int e = posix_spawn(&pid, exe, &fa, NULL, argv, environ);
     unsetenv(env_name);
     posix_spawn_file_actions_destroy(&fa);
@@ -1627,26 +1703,83 @@ int plat_run_self(const char *env_name, const char *env_value, char *out, size_t
         close(p[0]);
         return -1;
     }
-    size_t len = 0;
-    char sink[512];
-    ssize_t k;
-    while (len + 1 < cap && (k = read(p[0], out + len, cap - 1 - len)) != 0)
-        if (k > 0) len += (size_t)k;
-        else if (errno != EINTR) break;
-    if (cap) out[len] = 0;
-    while ((k = read(p[0], sink, sizeof sink)) > 0 || (k < 0 && errno == EINTR)) {}
-    close(p[0]);
-    int status = 0;
-    uint64_t end = plat_now_ns() + (uint64_t)timeout_ms * 1000000u;
-    while (waitpid(pid, &status, timeout_ms ? WNOHANG : 0) == 0) {
-        if (plat_now_ns() >= end) {
-            kill(pid, SIGKILL);
-            waitpid(pid, &status, 0);
+    size_t len = 0, drain = 0;
+    char sink[4096];
+    int status = 0, done = 0, failed = 0, pipe_open = 1;
+    for (;;) {
+        uint64_t now = plat_now_ns();
+        if (!done) {
+            pid_t waited = waitpid(pid, &status, WNOHANG);
+            if (waited < 0) {
+                if (errno == EINTR) continue;
+                failed = 1;
+                // An error does not prove that this pid still names our child; do not signal it.
+                done = 1;
+                break;
+            }
+            if (waited == pid) {
+                done = 1;
+                // A descendant may keep the pipe open or continue writing. Capture only the bytes buffered when
+                // the direct child exited, rather than waiting for that descendant's EOF, even with no timeout.
+                int available = 0;
+                if (ioctl(p[0], FIONREAD, &available) || available < 0) {
+                    failed = 1;
+                    break;
+                }
+                drain = (size_t)available;
+            }
+        }
+        if (deadline && now >= deadline) {
+            if (!done) {
+                kill(pid, SIGKILL);
+                pid_t waited;
+                do waited = waitpid(pid, &status, 0);
+                while (waited < 0 && errno == EINTR);
+                if (waited != pid) failed = 1;
+                done = 1;
+            }
             break;
         }
-        plat_sleep_ms(10);
+        if (done && !drain) break;
+        size_t room = cap && len < cap - 1 ? cap - 1 - len : 0;
+        size_t want = room && room < sizeof sink ? room : sizeof sink;
+        if (done && want > drain) want = drain;
+        ssize_t got = pipe_open ? read(p[0], room ? out + len : sink, want) : 0;
+        if (got > 0) {
+            if (room) len += (size_t)got;
+            if (done) drain -= (size_t)got;
+            continue;   // the process and deadline are checked even while discarding a continuous output stream
+        }
+        if (got < 0 && errno == EINTR) continue;
+        if (got < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+            failed = 1;
+            break;
+        }
+        if (done) break;
+        if (!got) pipe_open = 0;
+        now = plat_now_ns();
+        if (deadline && now >= deadline) continue;
+        int wait_ms = 10;
+        if (deadline) {
+            uint64_t left_ms = (deadline - now + 999999u) / 1000000u;
+            if (left_ms < (uint64_t)wait_ms) wait_ms = (int)left_ms;
+        }
+        struct pollfd ready = {.fd = p[0], .events = POLLIN};
+        if (poll(pipe_open ? &ready : NULL, pipe_open ? 1 : 0, wait_ms) < 0 && errno != EINTR) {
+            failed = 1;
+            break;
+        }
     }
-    return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + (WIFSIGNALED(status) ? WTERMSIG(status) : 0);
+    if (!done) {
+        kill(pid, SIGKILL);
+        pid_t waited;
+        do waited = waitpid(pid, &status, 0);
+        while (waited < 0 && errno == EINTR);
+        if (waited != pid) failed = 1;
+    }
+    if (cap) out[len] = 0;
+    close(p[0]);
+    return failed ? -1 : WIFEXITED(status) ? WEXITSTATUS(status) : 128 + (WIFSIGNALED(status) ? WTERMSIG(status) : 0);
 }
 
 int plat_random(void *out, size_t n) {
@@ -2090,11 +2223,28 @@ int plat_restart(void) {
     return e == 0;
 }
 
-int plat_spawn(const char *const *argv, const char *cwd) {
+// Reserve a reaper before creating a detached child: a thread-creation failure then leaves no unowned child.
+// argv and cwd are borrowed only until done is signalled. The two references keep the condition's lock alive until
+// both threads have finished unlocking it, even if the caller returns while the worker enters waitpid.
+typedef struct {
+    PlatMutex lock;
+    PlatCond changed;
+    const char *const *argv;
+    const char *cwd;
+    unsigned refs;
+    int done, ok;
+} SpawnRequest;
+
+static void spawn_request_release(SpawnRequest *request) {
+    if (__atomic_fetch_sub(&request->refs, 1u, __ATOMIC_ACQ_REL) == 1) free(request);
+}
+
+static void *spawn_reap_main(void *arg) {
+    SpawnRequest *request = arg;
     posix_spawn_file_actions_t fa;
     posix_spawn_file_actions_init(&fa);
     spawn_close_from(&fa, 3);
-    posix_spawn_file_actions_addchdir_np(&fa, cwd);
+    posix_spawn_file_actions_addchdir_np(&fa, request->cwd);
     posix_spawnattr_t at;
     posix_spawnattr_init(&at);
     sigset_t none, all;
@@ -2104,10 +2254,49 @@ int plat_spawn(const char *const *argv, const char *cwd) {
     posix_spawnattr_setsigdefault(&at, &all);
     posix_spawnattr_setflags(&at, POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSID);
     pid_t pid;
-    int e = posix_spawn(&pid, argv[0], &fa, &at, (char *const *)argv, environ);
+    int e = posix_spawn(&pid, request->argv[0], &fa, &at, (char *const *)request->argv, environ);
     posix_spawnattr_destroy(&at);
     posix_spawn_file_actions_destroy(&fa);
-    return e == 0;
+    plat_mutex_lock(&request->lock);
+    request->ok = e == 0;
+    request->done = 1;
+    plat_cond_signal(&request->changed);
+    plat_mutex_unlock(&request->lock);
+    spawn_request_release(request);   // argv, cwd and the request are never used after the launch is reported
+    if (!e) {
+        pid_t waited;
+        do waited = waitpid(pid, NULL, 0);
+        while (waited < 0 && errno == EINTR);
+    }
+    return NULL;
+}
+
+int plat_spawn(const char *const *argv, const char *cwd) {
+    SpawnRequest *request = calloc(1, sizeof *request);
+    if (!request) return 0;
+    request->argv = argv;
+    request->cwd = cwd;
+    request->refs = 2;
+    // This OS-only worker needs no crash signal stack or PlatThread handle, both kept by the general thread wrapper.
+    pthread_attr_t attributes;
+    int error = pthread_attr_init(&attributes);
+    if (error) { free(request); return 0; }
+    error = pthread_attr_setstacksize(&attributes, 64 << 10);
+    if (!error) error = pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
+    plat_mutex_lock(&request->lock);
+    pthread_t worker;
+    if (!error) error = pthread_create(&worker, &attributes, spawn_reap_main, request);
+    pthread_attr_destroy(&attributes);
+    if (error) {
+        plat_mutex_unlock(&request->lock);
+        free(request);   // no worker and no child were created
+        return 0;
+    }
+    while (!request->done) plat_cond_wait(&request->changed, &request->lock);
+    int ok = request->ok;
+    plat_mutex_unlock(&request->lock);
+    spawn_request_release(request);
+    return ok;   // the worker waits for the child independently of the caller
 }
 
 int plat_restart_wait(uint32_t timeout_ms) {

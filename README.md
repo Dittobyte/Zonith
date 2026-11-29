@@ -55,7 +55,7 @@ Zonith started as a fork of [TotK Recomp](https://github.com/valentderah/totk-pc
 ### Easy setup
 - **Use your dump as it comes:** NSP and XCI game files, and compressed NSZ and XCZ as they are. The setup unpacks them itself.
 - Game updates **1.1.0, 1.2.1 and 1.4.3**; 1.2.1 and 1.4.3 saves carry over between them.
-- Setup and in-game menu in **English, Russian, Brazilian Portuguese and Simplified Chinese**.
+- Setup and in-game menu in **12 languages**: English, Russian, Brazilian Portuguese, Simplified Chinese, German, French, Spanish, Italian, Dutch, Japanese, Korean and Vietnamese.
 - **Updating keeps your saves and settings:** run a newer setup on the same folder.
 
 ### Graphics
@@ -88,11 +88,14 @@ Zonith started as a fork of [TotK Recomp](https://github.com/valentderah/totk-pc
 
 ### Windows
 
-Requirements: Windows 10 or later, an x86-64 CPU with SSE4.2 (AVX2/FMA machines get a faster build), a GPU with Vulkan 1.3 and `VK_EXT_external_memory_host`, about 36 GiB free during setup (20 GiB after).
+Requirements: Windows 10 or later, an x86-64 CPU with SSE4.2 (AVX2/FMA machines get a faster build), a GPU with Vulkan 1.3 (`VK_EXT_external_memory_host` recommended: without it the game copies its memory pools and runs slower), about 36 GiB free during setup (20 GiB after).
 
 1. Download `TotK-Setup-<version>-windows.zip` from [Releases](../../releases/latest) and unpack it.
 2. Start `TotK-Setup.exe`. If SmartScreen warns about an unsigned app, choose *More info*, then *Run anyway*.
-3. Pick your game files, the language and an install folder, and press *Start*. The setup builds the game once. With an NVIDIA RTX GPU it also downloads NVIDIA DLSS, unless you untick *Download NVIDIA DLSS*; turn DLSS on in the menu (F1).
+3. Pick your game files, the language and an install folder, and press *Start*. The setup builds the game once. With
+   an NVIDIA RTX GPU it also downloads NVIDIA DLSS, unless you untick *Download NVIDIA DLSS*; turn DLSS on in the
+   menu (F1). With *Download AMD FSR 4* ticked (the default with an AMD GPU) it downloads AMD's FSR SDK libraries;
+   in the menu, pick *AMD FSR 4* as the *3D scene upscaler*.
 4. Play `totk.exe` from the install folder.
 
 ### Linux, SteamOS and the Steam Deck

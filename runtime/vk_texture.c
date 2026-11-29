@@ -59,8 +59,12 @@ typedef struct Tex {
     uint8_t run;                  // frames in a row up to run_frame with a GPU write, counted up to WB_RUN
     uint64_t wr_fence;            // any entry: newest submission recorded to write its image (render, copy, clear,
                                   // storage binding); ReadTexels waits for it instead of draining the replay queue
+    uint64_t wr_seq;              // order of the newest GPU write into its image among all entries (gpu_written_seq),
+                                  // or of the one whose content alias_copy took; 0: never written by the GPU
     uint8_t listed;               // in owned[]
     uint8_t eager_cand;           // in eager_c[]: rendered by the value being recorded, snapshot not taken yet
+    uint8_t eager_dry;            // snapshots made for it since its last write-back while it was not written back lately
+    uint8_t unwatched;            // mirrored, but its storage has no write watch (vk_mem_watch_texture): uploaded at every check
     struct EagerSnap *eager;      // wb_eager: the staging copy of the image that value eager->value ended with
     uint64_t wb_last;             // wb_eager: gpu_fence of the newest render a write-back took (0: never written back)
     uint8_t *snap;                // a texture that fills no page: its storage bytes when the GPU write was recorded
@@ -71,7 +75,31 @@ typedef struct Tex {
     uint64_t use_seq;             // order of the last creation or take-back among all entries
     uint64_t rel_seq;             // while released: use_seq of the newest entry placed before this release; an entry
                                   // with a later use_seq on overlapping storage replaced this one's bytes
+    uint64_t dbg;                 // TOTK_TEX_WATCH: an id for this image, told apart in the log
 } Tex;
+
+// TOTK_TEX_WATCH=<hex storage address>: log which image of that storage a pass renders into, which one a binding
+// samples, and which image a new descriptor made. A sample that reads another image than the pass wrote holds stale or
+// empty content, and the log says so.
+static uint64_t diag_addr;
+static int diag_on = -1;
+static uint64_t diag_ids;
+static int diag_ready(void) {
+    if (diag_on < 0) {
+        const char *e = cfg_get("TOTK_TEX_WATCH");   // unset: the console build has no ini key, and strtoull(NULL) faults
+        diag_on = e ? (diag_addr = strtoull(e, NULL, 0)) != 0 : 0;
+    }
+    return diag_on;
+}
+static void diag_sample(int id, const Tex *e) {
+    if (e && diag_ready() && e->key.addr == diag_addr)
+        rt_log("texwatch: binding %d samples image #%llu", id, (unsigned long long)e->dbg);
+}
+void vk_texture_diag_target(const VkTexImage *img) {
+    const Tex *e = (const Tex *)img;
+    if (e && diag_ready() && e->key.addr == diag_addr)
+        rt_log("texwatch: a pass renders into image #%llu", (unsigned long long)e->dbg);
+}
 
 // A slot keeps what vk_texture_by_id resolved for it, so a draw binding skips the key lookup and the address chain: the
 // entry (ce), valid while the generation of its address (agen) is still cgen, the view and has_view handed out with it,
@@ -116,6 +144,7 @@ static Tex **owned;
 static int nowned, cowned;
 static uint64_t max_owned;   // largest storage size in owned[]
 static uint64_t gpu_writes;  // GPU writes into mirrored textures so far: Tex.gpu_seq
+static uint64_t gpu_written_seq;   // GPU writes into any texture so far: Tex.wr_seq
 // Bumped whenever the entry a slot resolves to can change: an entry created or destroyed, released or taken back into
 // use (the slot lookup and the follow of a finalized slot read only by_key, by_addr and the released flags).
 static uint32_t tex_gen = 1;
@@ -154,14 +183,56 @@ static void tex_init(void *p) {
 }
 static _Thread_local int tex_depth;   // how often this thread holds tex_lock (entry_of releases it for a wait)
 static _Thread_local uint32_t tex_settles;   // entry_of waits of this thread (vk_texture_by_id_locked)
+// Slot registrations that found tex_lock held wait here instead of on the lock (vk_texture_register). The
+// replay thread holds the lock for a whole texture upload or creation, milliseconds at a time, and the game registers
+// textures on its frame threads and on its streaming threads: a frame thread stood still for 4-8 ms, and a streaming
+// thread (priority 51-53) kept its virtual core for 6-10 ms of waiting while frame threads needed it (measured:
+// in a quarter of the field's frames over 20 ms). Whoever takes the lock applies the waiting registrations first
+// (lock), in their order, so no reader under the lock sees a slot table older than before; and whoever lets it go
+// looks once more (unlock), so a registration queued while the lock was held never waits for the next taker.
+typedef struct { int id, has_v; tex_t t; view_t v; } RegPend;
+static PlatMutex pend_lock = PLAT_MUTEX_INIT;   // lock order: tex_lock, then pend_lock
+static RegPend *pend_v;
+static uint32_t pend_cap;
+static uint32_t pend_n;   // written under pend_lock, read without it
+static void register_apply(int id, const tex_t *t, const view_t *v);
+
+static void pend_drain(void) {   // tex_lock held
+    plat_mutex_lock(&pend_lock);
+    uint32_t n = pend_n;
+    for (uint32_t i = 0; i < n; i++) register_apply(pend_v[i].id, &pend_v[i].t, pend_v[i].has_v ? &pend_v[i].v : NULL);
+    __atomic_store_n(&pend_n, 0, __ATOMIC_SEQ_CST);
+    plat_mutex_unlock(&pend_lock);
+}
+
 static void lock(void) {
     if (!__atomic_load_n(&tex_ready, __ATOMIC_ACQUIRE)) plat_once(&tex_once, tex_init, NULL);
     plat_rmutex_lock(&tex_lock);
-    tex_depth++;
+    if (!tex_depth++ && __atomic_load_n(&pend_n, __ATOMIC_RELAXED)) pend_drain();
 }
 static void unlock(void) {
-    tex_depth--;
+    int outer = !--tex_depth;
     plat_rmutex_unlock(&tex_lock);
+    // A registration queued after this thread's last look: its own try for the lock failed while this thread held it,
+    // so this thread applies it (both sides use sequentially consistent accesses: one of the two sees the other).
+    while (outer && __atomic_load_n(&pend_n, __ATOMIC_SEQ_CST) && plat_rmutex_trylock(&tex_lock)) {
+        tex_depth++;
+        pend_drain();
+        tex_depth--;
+        plat_rmutex_unlock(&tex_lock);
+    }
+}
+// vk_texture_register and vk_texture_release, which game threads reach from nvnTexturePoolRegisterTexture,
+// nvnTextureFinalize and a re-initialize: a lock another thread holds (through an upload or a GPU wait) is timed for the
+// `waits:` line (VKW_TEX). An uncontended take costs what lock() does.
+static void lock_counted(void) {
+    if (!__atomic_load_n(&tex_ready, __ATOMIC_ACQUIRE)) plat_once(&tex_once, tex_init, NULL);
+    if (!plat_rmutex_trylock(&tex_lock)) {
+        uint64_t t0 = plat_now_ns();
+        plat_rmutex_lock(&tex_lock);
+        vk_wait_note(VKW_TEX, plat_now_ns() - t0);
+    }
+    tex_depth++;
 }
 
 static uint32_t umax(uint32_t a, uint32_t b) { return a > b ? a : b; }
@@ -521,6 +592,12 @@ static Tex *create_tex(const tex_t *t, const TexKey *k, int defer_init) {
         p->swz[0] = NVN_TEXTURE_SWIZZLE_R, p->swz[1] = NVN_TEXTURE_SWIZZLE_G, p->swz[2] = NVN_TEXTURE_SWIZZLE_B,
         p->swz[3] = NVN_TEXTURE_SWIZZLE_A;
     p->mirrored = (uint8_t)tex_mirrored(t);
+    if (p->mirrored && !vk_mem_watch_texture((uintptr_t)t->mem, t->L.size)) {   // pool watch (vk_memory.c)
+        static volatile int32_t n_unwatched;
+        e->unwatched = 1;
+        log_limited(&n_unwatched, "texture storage %#llx+%#llx is not in a watched memory pool: uploaded at every check",
+                    (unsigned long long)(uintptr_t)t->mem, (unsigned long long)t->L.size);
+    }
     p->bound = e->bound_to != NULL;
     p->block_views = (uint8_t)block_views;
     p->fb_usage = (uint8_t)fb_usage;
@@ -1043,9 +1120,11 @@ static void upload_cpu(Tex *e) {
 #define DESWZ_CHUNK (32ull << 20)
 
 // Uploads by path since the last perf summary (TOTK_TRACE=perf): 0 GPU, else why the CPU took it.
-enum { UP_GPU, UP_MODE, UP_LINEAR, UP_RGB, UP_ASTC_CPU, UP_BPB, UP_NOT_LIVE, UP_GEOM, UP_LIMITS, UP_SCRATCH, UP_WHY };
+enum { UP_GPU, UP_MODE, UP_LINEAR, UP_RGB, UP_ASTC_CPU, UP_BPB, UP_NOT_LIVE, UP_GEOM, UP_LIMITS, UP_SCRATCH, UP_AHEAD,
+       UP_WHY };
 static const char *const up_why_name[UP_WHY] = {"gpu", "cpu mode", "linear", "rgb", "astc on cpu", "bytes per block",
-                                                "not an imported pool", "layout", "device limits", "scratch"};
+                                                "not an imported pool", "layout", "device limits", "scratch",
+                                                "frame ahead"};
 static uint64_t up_n[UP_WHY], up_bytes[UP_WHY], up_ns[UP_WHY];
 static int up_why;   // upload_gpu's reason for returning 0 (texture lock held)
 
@@ -1057,6 +1136,10 @@ static int upload_gpu(Tex *e) {
     int mode = vk_deswz_mode();
     up_why = mode == VK_DESWZ_CPU ? UP_MODE : nvn_tex_is_linear(d) ? UP_LINEAR : e->f.expand_rgb ? UP_RGB : UP_GPU;
     if (up_why) return 0;
+    // TOTK_SYNC_AHEAD=1 in place (vk_ahead.h): the batch reads the pool when the GPU runs it, which can be after the
+    // game was told the frame is done and writes the storage again. A texture the CPU rewrote after its last upload is
+    // one the game writes while the game runs: deswizzled on the CPU now, from the bytes of this frame.
+    if (vk_ahead_g.deswz && e->uploaded) return up_why = UP_AHEAD, 0;
     int astc = e->f.astc_bw != 0, agpu = astc && vk_astc_gpu();
     if (astc && (!agpu || vk_astc_mode() == VK_ASTC_CHECK)) return up_why = UP_ASTC_CPU, 0;   // or ASTC's check mode
     int bw, bh, bpb = nvn_fmt_bpb(d->format, &bw, &bh);
@@ -1211,6 +1294,7 @@ static int upload_gpu(Tex *e) {
     vk_upload_end();
     if (vk_upload_held() > UPLOAD_HELD_MAX) vk_upload_flush(0);
     free(dr), free(rg), free(ar);
+    if (vk_ahead_on) vk_ahead_read(e->pub.addr, t->L.size, AH_DESWZ, 0);   // the batch reads the pool when it runs
     return 1;
 }
 
@@ -1286,6 +1370,7 @@ static void make_fresh(Tex *e) {
     }
     uint32_t now;
     int ch = vk_mem_changed(e->pub.addr, size, e->wgen, &now);
+    if (e->unwatched) ch = -1;
     e->wgen = now;
     e->last_ch = ch;
     if (ch) upload(e);   // 1 written, -1 not tracked: both upload again
@@ -1299,6 +1384,7 @@ static void make_fresh_snap(Tex *e) {
     uint32_t now;
     n_checks++;
     int ch = vk_mem_changed_snap(e->pub.addr, e->t.L.size, e->uploaded ? e->wgen : 0, submit_epoch, &now);
+    if (e->unwatched) ch = -1;
     e->wgen = now;
     if (!e->uploaded) { upload(e); return; }
     e->last_ch = ch;
@@ -1440,6 +1526,14 @@ static Tex *entry_of(const tex_t *t) {
         }
         if (!(e = create_tex(t, &k, tex_alias))) return NULL;
         perf_count(PERF_CNT_TEX_NEW);
+        int watched = diag_ready() && k.addr == diag_addr;
+        if (watched) {
+            e->dbg = ++diag_ids;
+            rt_log("texwatch: image #%llu made at %#llx: fmt %#x %ux%u levels %u target %d samples %d bytes %u %s", 
+                   (unsigned long long)e->dbg, (unsigned long long)k.addr, (unsigned)k.d.format, (unsigned)k.d.width,
+                   (unsigned)k.d.height, (unsigned)k.d.levels, (int)k.d.target, (int)k.d.samples, (unsigned)e->t.L.size,
+                   e->bound_to ? "in pool memory" : "own memory");
+        }
         dropped_check(&k);
         e->use_seq = ++use_counter;
         // released entries of another descriptor at this address are replaced by the new one; a live one holding
@@ -1456,10 +1550,13 @@ static Tex *entry_of(const tex_t *t) {
                 src = p;
         }
         if (alias) perf_count(PERF_CNT_TEX_ALIAS);
+        int copied = 0;
         if (tex_alias) {
             if (src && alias_copy(e, src)) {
+                copied = 1;
                 n_alias_copied++;
                 e->pub.cgen++;
+                e->wr_seq = src->wr_seq;
                 if (e->pub.mirrored) {   // the content is src's GPU render, newer than the storage bytes
                     vk_mem_changed(e->pub.addr, e->t.L.size, 0, &e->wgen);
                     e->uploaded = 1;
@@ -1473,6 +1570,10 @@ static Tex *entry_of(const tex_t *t) {
                 }
             }
         }
+        if (watched)
+            rt_log("texwatch: image #%llu at %#llx: %s", (unsigned long long)e->dbg, (unsigned long long)k.addr,
+                   copied ? "took the live image's content" : alias ? "starts empty, no source to take it from"
+                                                                   : "alone at its storage");
         e->next_at = nvn_hm_get(&by_addr, &k.addr);
         nvn_hm_put(&by_addr, &k.addr, e);
         nvn_hm_put(&by_key, &k, e);
@@ -1591,9 +1692,24 @@ static void wb_eager_init(void) {
 static void eager_candidate(Tex *e) {
     if (wb_eager < 0) wb_eager_init();
     if (wb_eager == EAGER_OFF || e->eager_cand || !e->gpu_fence) return;
-    if (!e->wb_last || e->gpu_fence > e->wb_last + EAGER_WINDOW) {   // not written back lately: no snapshot, free the old
-        eager_release(e);
-        return;
+    // TOTK_WB_EAGER_ALL (vk_ran_default): a target that was not written back lately gets a snapshot too. Without it the
+    // first write-back of a target took the blocking path: the game's main thread waited 5-14 ms for the GPU inside
+    // its frame wait, with the texture lock and its virtual core held. TotK draws a grass map once when a terrain
+    // tile loads and reads it back once, so every one of them went that way: 50-100 waits in 45 s of play (300-560 ms).
+    // Every wanted target is written back at the next frame wait when the game reads it; eager_sweep frees a snapshot
+    // after EAGER_WINDOW values.
+    static int all = -1;
+    if (all < 0) all = rt_knob("WB_EAGER_ALL", vk_ran_default());
+    if (!e->wb_last || e->gpu_fence > e->wb_last + EAGER_WINDOW) {   // not written back lately
+        // (three snapshots that no write-back used, then no more until one comes: some targets are drawn again and
+        // again and never read; a snapshot each time doubled the staging copies at Lookout Landing)
+        // (a target of one page or less always gets its snapshot: two 128-byte targets that the game draws every
+        // frame and reads now and then made 38 of the 49 blocking write-backs left in a Lookout Landing play run)
+        if (!RT_KNOB_ON(all) || (e->eager_dry >= 3 && e->t.L.size > 4096)) {
+            eager_release(e);   // no snapshot, free the old
+            return;
+        }
+        if (e->eager_dry < 255) e->eager_dry++;
     }
     if (neager_c == ceager_c) {
         ceager_c = ceager_c ? 2 * ceager_c : 32;
@@ -1617,6 +1733,7 @@ void vk_texture_gpu_written(const tex_t *t) {
         }
         e->pub.gpu_owned = 1;
         e->pub.cgen++;
+        e->wr_seq = ++gpu_written_seq;
         uint64_t f = vk_exec_recording_fence();
         if (f > e->wr_fence) e->wr_fence = f;
         if (e->pub.mirrored) {
@@ -1649,7 +1766,7 @@ void vk_texture_release(const tex_t *t) {
     if (!t || !t->mem) return;
     TexKey k;
     make_key(t, &k);
-    lock();
+    lock_counted();
     Tex *e = nvn_hm_get(&by_key, &k);
     if (e && !e->released) {
         e->released = 1;
@@ -1680,7 +1797,42 @@ void vk_texture_range_gone(uint64_t lo, uint64_t size, VmaAllocation alloc) {
 // ---------------------------------------------------------------- descriptor slots
 void vk_texture_register(int id, const tex_t *t, const view_t *v) {
     if (id < 0 || id >= (1 << 20)) rt_fatal("vk: texture slot %d out of range", id);
-    lock();
+    static int defer = -1;   // TOTK_TEX_REG_DEFER (vk_ran_default); 0: wait for the lock
+    if (defer < 0) defer = rt_knob("TEX_REG_DEFER", vk_ran_default());
+    if (!RT_KNOB_ON(defer) || tex_depth) {
+        lock_counted();   // the wait is counted (vk_wait_note VKW_TEX)
+        register_apply(id, t, v);
+        unlock();
+        return;
+    }
+    if (!__atomic_load_n(&tex_ready, __ATOMIC_ACQUIRE)) plat_once(&tex_once, tex_init, NULL);
+    if (plat_rmutex_trylock(&tex_lock)) {
+        if (!tex_depth++ && __atomic_load_n(&pend_n, __ATOMIC_RELAXED)) pend_drain();
+        register_apply(id, t, v);
+        unlock();
+        return;
+    }
+    plat_mutex_lock(&pend_lock);
+    if (pend_n == pend_cap) {
+        pend_cap = pend_cap ? pend_cap * 2 : 64;
+        pend_v = realloc(pend_v, sizeof *pend_v * pend_cap);
+        if (!pend_v) rt_fatal("vk: out of memory for waiting texture registrations");
+    }
+    RegPend *r = &pend_v[pend_n];
+    r->id = id;
+    r->t = *t;
+    r->has_v = v != NULL;
+    if (v) r->v = *v;
+    __atomic_store_n(&pend_n, pend_n + 1, __ATOMIC_SEQ_CST);
+    plat_mutex_unlock(&pend_lock);
+    if (plat_rmutex_trylock(&tex_lock)) {   // let go meanwhile: nobody else may come for a long time
+        tex_depth++;
+        pend_drain();
+        unlock();
+    }
+}
+
+static void register_apply(int id, const tex_t *t, const view_t *v) {   // tex_lock held
     if (id >= ntslots) {
         int n = ntslots ? ntslots : 1024;
         while (n <= id) n *= 2;
@@ -1706,7 +1858,6 @@ void vk_texture_register(int id, const tex_t *t, const view_t *v) {
     s->has_view = v != NULL;
     if (v) s->v = *v;
     else memset(&s->v, 0, sizeof s->v);
-    unlock();
 }
 
 // The entry slot s resolves to at op pos, and the view and has_view a caller gets with it (the slot's, with the
@@ -1727,14 +1878,19 @@ static Tex *slot_resolve(TexSlot *s, view_t *view, int *has_view, uint32_t pos) 
         // thumbnail of the fused object, RGBA8 at the same storage, was the live entry, and the menu drew it behind
         // the wheel (the object's silhouette, or garbled colours). Without such an entry the released one keeps the
         // slot: its image holds what was last written through that descriptor.
+        // Another live entry of the format takes the slot only when the GPU wrote it after the released one (wr_seq),
+        // the newest written of them: the storage holds what was written last. A shrine monk's message box renders the
+        // glow of each phrase into a 435x113 R8 target and finalizes it, and before the last phrase another UI filter
+        // left a live 386x71 R8 target at the same storage; the glow slot followed it, and the 386x71 image read the
+        // 435x113 render in its own block layout: rectangles of shuffled 64x64 blocks around the monk's last words.
         Tex *own = e, *any = NULL;
         e = NULL;
         for (Tex *p = nvn_hm_get(&by_addr, &k.addr); p; p = p->next_at) {
             if (!live_at(p, pos) || linear_format(p->key.d.format) != linear_format(k.d.format)) continue;
-            if (!any) any = p;
             if (same_but_swizzle(&p->key, &k)) { e = p; break; }
+            if (!any || p->wr_seq > any->wr_seq) any = p;
         }
-        if (!e) e = any ? any : own;
+        if (!e) e = any && (!own || any->wr_seq >= own->wr_seq) ? any : own;
     }
     TexSlot copy;   // entry_of may release the lock (a chunk's wait), and a registration then moves tslots
     if (!e && s->t.mem) copy = *s, s = &copy, e = entry_of(&s->t);
@@ -1792,6 +1948,7 @@ const VkTexImage *vk_texture_by_id_locked(int id, view_t *view, int *has_view) {
         }
         if (view) *view = has_view ? v : s->v;
         if (has_view) *has_view = view ? hv : s->has_view;
+        diag_sample(id, f);
         return f ? &f->pub : NULL;
     }
     if (!s->ce || s->cgen != g) {   // resolved again: an entry at its address was created, dropped or released, or the
@@ -1804,6 +1961,7 @@ const VkTexImage *vk_texture_by_id_locked(int id, view_t *view, int *has_view) {
             if (r && (!r->uploaded || r->checked != submit_epoch)) make_fresh_snap(r), r->checked = submit_epoch;
             if (view) *view = has_view ? v : s->v;
             if (has_view) *has_view = view ? hv : s->has_view;
+            diag_sample(id, r);
             return r ? &r->pub : NULL;
         }
         s->ce = r;
@@ -1826,6 +1984,7 @@ const VkTexImage *vk_texture_by_id_locked(int id, view_t *view, int *has_view) {
     }
     if (view) *view = has_view ? s->cview : s->v;
     if (has_view) *has_view = view ? s->chas_view : s->has_view;
+    diag_sample(id, e);
     return e ? &e->pub : NULL;
 }
 
@@ -2024,11 +2183,104 @@ static void texels_read_take(const Tex *e, const Region *g, const TexRead *t, ui
     vmaDestroyBuffer(vk_ctx()->vma, t->sb, t->sa);
 }
 
+// A WriteTexels image write: the caller rows in a staging buffer laid out as the image holds them, and what the copy
+// into the image needs. texels_write_plan (texture lock) sizes it from the entry, texels_write_fill fills the staging
+// (no lock: memcpy, ASTC decode, RGB expansion), texels_write_record records the copy into the open upload batch.
+struct VkTexWrite {
+    tex_t t;                      // vk_write_texels_begin: a copy, the game may reuse the object before the replay
+    Region g;
+    NVNcopyRegion r;
+    TexVkFormat f;                // the entry's format; an entry of the same key has the same one
+    VkImageAspectFlags aspect;
+    uint32_t w, h;
+    size_t slice;                 // bytes per depth slice in the staging buffer
+    int agpu, bc_cut;             // agpu: raw ASTC blocks decoded by vk_astc_record; bc_cut: a BC3 region it cannot take
+    VkBuffer sb;
+    VmaAllocation sa;
+};
+
+static int texels_write_plan(Tex *e, const Region *g, const NVNcopyRegion *r, VkTexWrite *w) {
+    static volatile int32_t n_ds;
+    if (!read_aspect(e, &w->aspect)) {
+        log_limited(&n_ds, "texels of packed depth-stencil format %#x are not copied", e->t.d.format);
+        return 0;
+    }
+    if (g->level >= e->pub.levels) return 0;
+    w->g = *g, w->r = *r, w->f = e->f;
+    w->w = (uint32_t)r->width, w->h = (uint32_t)r->height;
+    int rgb = e->f.expand_rgb, astc = e->f.astc_bw != 0;
+    w->agpu = astc && vk_astc_gpu();
+    size_t ib = w->agpu ? 0 : astc ? 4 : rgb ? (size_t)g->bpb / 3 * 4 : 0;
+    w->slice = ib ? (size_t)w->w * w->h * ib : g->wb * g->hb;   // agpu: the raw blocks, decoded by vk_astc_record
+    // A BC3 image takes whole 4x4 blocks, or a part that ends on the mip's edge; a region of a 5x5 or 6x6 footprint
+    // may end inside a block (vk_astc_record checks the start corner).
+    uint32_t mw = e->t.d.width >> g->level, mh = e->t.d.height >> g->level;
+    w->bc_cut = e->f.astc_bc && (((w->w & 3) && (uint32_t)r->xoffset + w->w != (mw ? mw : 1)) ||
+                                 ((w->h & 3) && (uint32_t)r->yoffset + w->h != (mh ? mh : 1)));
+    return 1;
+}
+
+static void texels_write_fill(VkTexWrite *w, const uint8_t *mem) {
+    const Region *g = &w->g;
+    int rgb = w->f.expand_rgb, astc = w->f.astc_bw != 0;
+    size_t ib = w->agpu ? 0 : astc ? 4 : rgb ? (size_t)g->bpb / 3 * 4 : 0;
+    uint8_t *stg = vk_staging(w->slice * (size_t)g->nz, &w->sb, &w->sa);
+    for (int z = 0; z < g->nz; z++) {
+        uint8_t *s = stg + w->slice * (size_t)z;
+        const uint8_t *m = mem + (size_t)z * g->img;
+        if (w->agpu) {
+            for (size_t y = 0; y < g->hb; y++) memcpy(s + y * g->wb, m + y * g->row, g->wb);
+        } else if (astc) {
+            uint8_t *tight = malloc(g->wb * g->hb);
+            for (size_t y = 0; y < g->hb; y++) memcpy(tight + y * g->wb, m + y * g->row, g->wb);
+            uint64_t a0 = perf_begin();
+            astc_decode_ldr_mt(tight, w->w, w->h, w->f.astc_bw, w->f.astc_bh, w->f.astc_srgb, s);
+            perf_end(PERF_ASTC, a0);
+            free(tight);
+        } else if (rgb) {
+            for (size_t y = 0; y < g->hb; y++) expand_rgb(w->t.d.format, m + y * g->row, s + y * w->w * ib, w->w);
+        } else {
+            for (size_t y = 0; y < g->hb; y++) memcpy(s + y * g->wb, m + y * g->row, g->wb);
+        }
+    }
+    vmaFlushAllocation(vk_ctx()->vma, w->sa, 0, VK_WHOLE_SIZE);
+}
+
+static void texels_write_record(Tex *e, const VkTexWrite *w) {
+    static volatile int32_t n_astc;
+    const Region *g = &w->g;
+    const NVNcopyRegion *r = &w->r;
+    VkBufferImageCopy *rg = calloc((size_t)g->nz, sizeof *rg);
+    if (!rg) rt_fatal("vk: out of memory for a texture write");
+    for (int z = 0; z < g->nz; z++)
+        rg[z] = (VkBufferImageCopy){.bufferOffset = w->slice * (size_t)z,
+                                    .imageSubresource = {w->aspect, g->level, g->is3d ? 0 : g->layer0 + (uint32_t)r->zoffset + (uint32_t)z, 1},
+                                    .imageOffset = {r->xoffset, r->yoffset, g->is3d ? r->zoffset + z : 0},
+                                    .imageExtent = {w->w, w->h, 1}};
+    VkCommandBuffer cb = vk_upload_begin();
+    barrier(cb, ALL_RW, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+    int done = 0;
+    if (w->agpu && !w->bc_cut) {   // bc_cut: nothing recorded, logged below as not decoded
+        VkAstcRegion *ar = calloc((size_t)g->nz, sizeof *ar);
+        for (int z = 0; z < g->nz; z++)
+            ar[z] = (VkAstcRegion){.src = w->slice * (size_t)z, .w = w->w, .h = w->h, .slices = 1, .level = rg[z].imageSubresource.mipLevel,
+                                   .layer = rg[z].imageSubresource.baseArrayLayer, .offset = rg[z].imageOffset};
+        uint64_t a0 = perf_begin();
+        done = vk_astc_record(cb, w->sb, w->slice * (size_t)g->nz, ar, g->nz, w->f.astc_bw, w->f.astc_bh, w->f.astc_srgb,
+                              w->f.astc_bc, e->pub.image, w->aspect, VK_NULL_HANDLE);
+        perf_end(PERF_ASTC, a0);
+        free(ar);
+    }
+    if (!w->agpu) vkCmdCopyBufferToImage(cb, w->sb, e->pub.image, VK_IMAGE_LAYOUT_GENERAL, (uint32_t)g->nz, rg);
+    else if (!done) log_limited(&n_astc, "WriteTexels of ASTC texture %#llx not decoded on the GPU: left as it was",
+                                (unsigned long long)e->pub.addr);
+    barrier(cb, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, ALL_RW);
+    vk_upload_end();
+    free(rg);
+}
+
 // Image <-> caller rows through a staging buffer; the GPU copy is waited for.
 static int image_texels(Tex *e, const Region *g, const NVNcopyRegion *r, uint8_t *mem, int write) {
-    static volatile int32_t n_astc, n_ds;
-    VkCtx *c = vk_ctx();
-    VkImageAspectFlags aspect;
     if (!write) {
         TexRead t;
         if (!texels_read_record(e, g, r, &t)) return 0;
@@ -2036,69 +2288,13 @@ static int image_texels(Tex *e, const Region *g, const NVNcopyRegion *r, uint8_t
         texels_read_take(e, g, &t, mem);
         return 1;
     }
-    if (!read_aspect(e, &aspect)) {
-        log_limited(&n_ds, "texels of packed depth-stencil format %#x are not copied", e->t.d.format);
-        return 0;
-    }
-    if (g->level >= e->pub.levels) return 0;
-    uint32_t w = (uint32_t)r->width, h = (uint32_t)r->height;
-    int rgb = e->f.expand_rgb, astc = e->f.astc_bw != 0, agpu = astc && vk_astc_gpu();
-    size_t texels = (size_t)w * h, ib = agpu ? 0 : astc ? 4 : rgb ? (size_t)g->bpb / 3 * 4 : 0;
-    size_t slice = ib ? texels * ib : g->wb * g->hb;   // agpu: the raw blocks, decoded by vk_astc_record
-    VkBuffer sb;
-    VmaAllocation sa;
-    uint8_t *stg = vk_staging(slice * (size_t)g->nz, &sb, &sa);
-    VkBufferImageCopy *rg = calloc((size_t)g->nz, sizeof *rg);
-    for (int z = 0; z < g->nz; z++) {
-        uint8_t *s = stg + slice * (size_t)z;
-        const uint8_t *m = mem + (size_t)z * g->img;
-        if (agpu) {
-            for (size_t y = 0; y < g->hb; y++) memcpy(s + y * g->wb, m + y * g->row, g->wb);
-        } else if (astc) {
-            uint8_t *tight = malloc(g->wb * g->hb);
-            for (size_t y = 0; y < g->hb; y++) memcpy(tight + y * g->wb, m + y * g->row, g->wb);
-            uint64_t a0 = perf_begin();
-            astc_decode_ldr_mt(tight, w, h, e->f.astc_bw, e->f.astc_bh, e->f.astc_srgb, s);
-            perf_end(PERF_ASTC, a0);
-            free(tight);
-        } else if (rgb) {
-            for (size_t y = 0; y < g->hb; y++) expand_rgb(e->t.d.format, m + y * g->row, s + y * w * ib, w);
-        } else {
-            for (size_t y = 0; y < g->hb; y++) memcpy(s + y * g->wb, m + y * g->row, g->wb);
-        }
-        rg[z] = (VkBufferImageCopy){.bufferOffset = slice * (size_t)z,
-                                    .imageSubresource = {aspect, g->level, g->is3d ? 0 : g->layer0 + (uint32_t)r->zoffset + (uint32_t)z, 1},
-                                    .imageOffset = {r->xoffset, r->yoffset, g->is3d ? r->zoffset + z : 0},
-                                    .imageExtent = {w, h, 1}};
-    }
-    VkCommandBuffer cb = vk_upload_begin();
-    vmaFlushAllocation(c->vma, sa, 0, VK_WHOLE_SIZE);
-    barrier(cb, ALL_RW, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
-    int done = 0;
-    // A BC3 image takes whole 4x4 blocks, or a part that ends on the mip's edge; a region of a 5x5 or 6x6 footprint
-    // may end inside a block (vk_astc_record checks the start corner).
-    uint32_t mw = e->t.d.width >> g->level, mh = e->t.d.height >> g->level;
-    int bc_cut = e->f.astc_bc && (((w & 3) && (uint32_t)r->xoffset + w != (mw ? mw : 1)) ||
-                                  ((h & 3) && (uint32_t)r->yoffset + h != (mh ? mh : 1)));
-    if (agpu && !bc_cut) {   // bc_cut: nothing recorded, logged below as not decoded
-        VkAstcRegion *ar = calloc((size_t)g->nz, sizeof *ar);
-        for (int z = 0; z < g->nz; z++)
-            ar[z] = (VkAstcRegion){.src = slice * (size_t)z, .w = w, .h = h, .slices = 1, .level = rg[z].imageSubresource.mipLevel,
-                                   .layer = rg[z].imageSubresource.baseArrayLayer, .offset = rg[z].imageOffset};
-        uint64_t a0 = perf_begin();
-        done = vk_astc_record(cb, sb, slice * (size_t)g->nz, ar, g->nz, e->f.astc_bw, e->f.astc_bh, e->f.astc_srgb, e->f.astc_bc,
-                              e->pub.image, aspect, VK_NULL_HANDLE);
-        perf_end(PERF_ASTC, a0);
-        free(ar);
-    }
-    if (!agpu) vkCmdCopyBufferToImage(cb, sb, e->pub.image, VK_IMAGE_LAYOUT_GENERAL, (uint32_t)g->nz, rg);
-    else if (!done) log_limited(&n_astc, "WriteTexels of ASTC texture %#llx not decoded on the GPU: left as it was",
-                                (unsigned long long)e->pub.addr);
-    barrier(cb, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, ALL_RW);
-    vk_upload_end();
+    VkTexWrite w;
+    if (!texels_write_plan(e, g, r, &w)) return 0;
+    w.t = e->t;
+    texels_write_fill(&w, mem);
+    texels_write_record(e, &w);
     vk_upload_flush(1);
-    free(rg);
-    vmaDestroyBuffer(c->vma, sb, sa);
+    vmaDestroyBuffer(vk_ctx()->vma, w.sb, w.sa);
     return 1;
 }
 
@@ -2166,6 +2362,57 @@ void vk_write_texels(const tex_t *t, const view_t *v, const NVNcopyRegion *r, co
         image_texels(e, &g, r, (uint8_t *)src, 1);
     }
     unlock();
+}
+
+// TOTK_REPLAY_ASYNC with TOTK_REPLAY_QUEUE_WRITE_TEXELS (vk_backend.c vk_be_write_texels), game thread: what
+// vk_write_texels does to guest memory happens now (a mirrored texture's storage and its write stamp), and the image
+// write is staged here and recorded by the replay thread in queue order (vk_write_texels_queued), after the queued
+// submissions before it, as the drain of the whole queue used to order it. A mirrored texture is staged even while the
+// CPU owns it: a queued render may make the GPU own it before the write's turn, and the image then needs the texels.
+// NULL when the image takes nothing; else *bytes is the staging held until the replay records it.
+VkTexWrite *vk_write_texels_begin(const tex_t *t, const view_t *v, const NVNcopyRegion *r, const uint8_t *src,
+                                  uint64_t row, uint64_t img, uint64_t *bytes) {
+    static volatile int32_t n_bad;
+    Region g;
+    if (!region_of(t, v, r, row, img, &g) || (v && v->set_format && v->format != t->d.format)) {
+        log_limited(&n_bad, "WriteTexels: invalid region %d,%d,%d %dx%dx%d or view format (format %#x)", r->xoffset,
+                    r->yoffset, r->zoffset, r->width, r->height, r->depth, t->d.format);
+        return NULL;
+    }
+    VkTexWrite *w = calloc(1, sizeof *w);
+    if (!w) rt_fatal("vk: out of memory (replay queue)");
+    lock();
+    Tex *e = entry_of(t);
+    if (e && e->pub.mirrored) {
+        if (!storage_texels(t, &g, r, (uint8_t *)src, 1))
+            log_limited(&n_bad, "WriteTexels: region outside level %u of texture %#llx", g.level, (unsigned long long)e->pub.addr);
+        vk_guest_written((uintptr_t)t->mem, t->L.size);
+    }
+    int ok = e && texels_write_plan(e, &g, r, w);
+    unlock();
+    if (!ok) { free(w); return NULL; }
+    w->t = *t;
+    texels_write_fill(w, src);
+    *bytes = w->slice * (size_t)g.nz;
+    return w;
+}
+
+// Replay thread, in queue order: the entry the texture has now gets the staged texels, unless it is mirrored and the
+// CPU owns it (its storage got them at vk_write_texels_begin). The staging goes once the upload batch is done.
+void vk_write_texels_queued(VkTexWrite *w) {
+    lock();
+    Tex *e = entry_of(&w->t);
+    int used = 0;
+    if (e && e->pub.mirrored && !e->pub.gpu_owned) {
+        if (e->uploaded) e->wt_n++;
+    } else if (e && w->g.level < e->pub.levels) {
+        texels_write_record(e, w);
+        vk_defer_buffer(w->sb, w->sa);   // stamped with the open batch, which holds the copy (lock order: tex, cmd)
+        used = 1;
+    }
+    unlock();
+    if (!used) vmaDestroyBuffer(vk_ctx()->vma, w->sb, w->sa);
+    free(w);
 }
 
 // ---------------------------------------------------------------- CPU reads of GPU-written storage
@@ -2433,6 +2680,7 @@ static void write_back_n(Tex **v, int n) {
         v[i]->gpu_dirty = 0;
         snap_forget(v[i]);   // the image's newest texels are in the storage: older snapshots would go back over them
         if (wb_eager > EAGER_OFF && v[i]->gpu_fence > v[i]->wb_last) v[i]->wb_last = v[i]->gpu_fence;   // eager_candidate's window
+        v[i]->eager_dry = 0;
     }
 }
 
@@ -2503,6 +2751,41 @@ uint64_t vk_texture_dirty_fence(uint64_t addr, uint64_t size) {
     return f;
 }
 
+// TOTK_SYNC_AHEAD=1 in place: the small targets written back lately, with the frame of the write-back. A target not in
+// the table within ONEOFF_FRAMES is a one-off read (a photo, a pick), which the frame wait waits for up to the value
+// that rendered it (vk_texture_oneshot); a target read back every frame or in turns gets the frame before. Adapted from
+// Savage Wind Recomp runtime/nvn/vulkan/exec.c readback_schedule (https://github.com/Revivedx/SavageWindRecomp @
+// bf6146c14c37fee8781a601e5a544b93dff6d75e, MIT, Copyright (c) 2026 Revivedx and the Savage Wind Recomp contributors,
+// Copyright (c) 2026 Peiikai). tex_lock.
+#define ONEOFF_N 64
+#define ONEOFF_FRAMES 16
+static struct { uint64_t addr, frame; } oneoff_last[ONEOFF_N];
+
+static int oneoff_streaming(uint64_t addr, uint64_t fr, int note) {
+    int k = 0;
+    while (k < ONEOFF_N - 1 && oneoff_last[k].addr && oneoff_last[k].addr != addr) k++;
+    int streaming = oneoff_last[k].addr == addr && oneoff_last[k].frame + ONEOFF_FRAMES >= fr;
+    if (note) oneoff_last[k].addr = addr, oneoff_last[k].frame = fr;
+    return streaming;
+}
+
+uint64_t vk_texture_oneshot(uint64_t lo, uint64_t hi) {
+    if (!__atomic_load_n(&small_pending, __ATOMIC_ACQUIRE)) return 0;   // nothing dirty left for a later value
+    uint64_t fr = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED), v = 0;
+    lock();
+    wb_cfg_init();
+    plat_mutex_lock_shared(&owned_lock);
+    for (int i = 0; i < nowned; i++) {
+        const Tex *e = owned[i];
+        if (e->gpu_dirty && e->gpu_fence > lo && e->gpu_fence <= hi && e->gpu_fence > v && wb_wanted(e) &&
+            !oneoff_streaming(e->pub.addr, fr, 0))
+            v = e->gpu_fence;
+    }
+    plat_mutex_unlock_shared(&owned_lock);
+    unlock();
+    return v;
+}
+
 // The image is the newest content only while nothing wrote the storage since the GPU render: TotK finalizes grass maps,
 // reuses their storage for new data and memcpys that data on, and writing the old image back first handed the copy
 // a stale map or stale resource bytes (wrong textures in the distance). Every hit is checked before any is written
@@ -2534,6 +2817,10 @@ void vk_texture_write_back(uint64_t addr, uint64_t size) {
         }
     write_back_n(hit, k);
     for (int i = 0; i < k; i++) perf_count(PERF_CNT_WB);
+    if (vk_ahead_g.oneshot) {
+        uint64_t fr = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED);
+        for (int i = 0; i < k; i++) oneoff_streaming(hit[i]->pub.addr, fr, 1);
+    }
     for (int i = k; i < n; i++) perf_count(PERF_CNT_WB_SKIP);
     free(hit);
     unlock();
@@ -2613,6 +2900,12 @@ void vk_texture_write_back_small(uint64_t fence) {
         }
     write_back_n(hit, k);
     for (int i = 0; i < k; i++) perf_count(PERF_CNT_WB);
+    if (vk_ahead_g.oneshot) {
+        uint64_t fr = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED);
+        for (int i = 0; i < k; i++) oneoff_streaming(hit[i]->pub.addr, fr, 1);
+    }
+    if (vk_ahead_on)
+        for (int i = 0; i < k; i++) vk_ahead_small(hit[i]->pub.addr, hit[i]->gpu_fence);
     for (int i = k; i < n; i++) perf_count(PERF_CNT_WB_SKIP);
     free(hit);
     wbs_tick();
@@ -2938,7 +3231,7 @@ void vk_sampler_register(int id, const samp_par *s) {
     unlock();
 }
 
-// DLSS upscaling (vk_sampler_dlss_bias): the scene's material textures, the filtered mipmapped ones that repeat, are
+// DLSS or FSR 3.1 upscaling (vk_sampler_dlss_bias): the scene's material textures, the filtered mipmapped ones that repeat, are
 // sampled for the output's resolution; clamped ones (post effects, LUTs, the UI) keep the game's bias.
 static float dlss_bias;
 
