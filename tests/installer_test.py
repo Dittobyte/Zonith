@@ -795,6 +795,49 @@ class CompileLockedTest(unittest.TestCase):
             self.assertIn('{log}', text['compile.exe_locked'], path.name)
 
 
+class HostTest(unittest.TestCase):
+    """The CLI as a program that hosts the setup runs it (docs/installer.md, "Hosting the setup")."""
+
+    @staticmethod
+    def cli(*args, cwd=ROOT):
+        # no PYTHONIOENCODING or PYTHONUTF8: a host passes none, and a Windows pipe defaults to the ANSI code page
+        env = {k: v for k, v in os.environ.items() if not k.startswith('PYTHON')}
+        return subprocess.run([sys.executable, '-m', 'installer', *map(str, args)], cwd=cwd, env=env,
+                              capture_output=True, timeout=300)
+
+    def test_describe(self):
+        r = self.cli('--describe')
+        self.assertEqual(r.returncode, 0, r.stderr.decode('utf-8', 'replace'))
+        d = json.loads(r.stdout.decode('utf-8'))
+        self.assertEqual(d['format'], 1)
+        self.assertEqual(d['release'], layouts.find(ROOT).release)
+        flags = {i['name']: i for i in d['inputs']}
+        self.assertEqual([n for n, i in flags.items() if i['first_install']], ['base', 'update', 'keys', 'lang', 'dest'])
+        self.assertEqual((flags['keys']['kind'], flags['firmware']['kind'], flags['lang']['kind'],
+                          flags['dlss']['kind']), ('file', 'folder', 'language', 'switch'))
+        self.assertNotIn('describe', flags)
+        self.assertEqual(d['steps'], [s.id for s in steps.all_steps()])
+        self.assertEqual(d['languages'], list(ini.LANGUAGES))
+        self.assertIn('step.compile', d['text']['de'])
+        self.assertFalse([k for k in d['text']['en'] if k.startswith(('ui.', 'launcher.'))])
+        self.assertEqual(d['install']['state'], state.NAME)
+        self.assertTrue(any(s['key'] == 'fullscreen' and s['menu'] for s in d['settings']['settings']))
+
+    def test_events_are_utf8_and_dest_is_required(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / 'Zelda Ü 测试'
+            r = self.cli('--lang', 'en-US', '--dest', dest, '--temp', Path(tmp) / 'temp')
+            events = [json.loads(line) for line in r.stdout.decode('utf-8').splitlines() if line.startswith('{')]
+            self.assertEqual(events[0]['type'], 'start')
+            self.assertEqual(events[0]['dest'], str(dest.resolve()))
+            self.assertEqual((events[-1]['type'], r.returncode), ('end', 1))
+            self.assertTrue(all(e['message'] for e in events if e['type'] == 'error'))
+            self.assertFalse(dest.exists())
+        r = self.cli('--lang', 'en-US')
+        self.assertEqual(r.returncode, 2)
+        self.assertEqual(json.loads(r.stdout)['id'], 'cli.usage')
+
+
 class IniTest(unittest.TestCase):
     EXAMPLE = '[display]\n# vk_present = mailbox\n\n[language]\n# locale = en-US\n# lang = en-US\n# x = 1\n'
 
