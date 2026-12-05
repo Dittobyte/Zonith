@@ -43,7 +43,7 @@
 
 Early development. The game is playable on Windows and Linux; visual bugs and crashes are still expected. Report problems as issues, following [CONTRIBUTING.md](CONTRIBUTING.md).
 
-Zonith started as a fork of [TotK Recomp](https://github.com/valentderah/totk-pc-recomp) and now goes its own way: it takes the best of TotK Recomp and [UltraTears](https://github.com/kuraeow/ultratears), with credit, and adds its own work on top. The main goal is a **stable 60 fps**, on handhelds too.
+Zonith started as a fork of [TotK Recomp](https://github.com/valentderah/totk-pc-recomp) and now goes its own way: it takes the best of TotK Recomp, with credit, and adds its own work on top. The main goal is a **stable 60 fps**, on handhelds too.
 
 ## Features
 

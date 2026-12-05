@@ -39,6 +39,8 @@ Forks of upstream with commits ahead of dev (compare API, 56 forks pushed since 
 
 ## Father family (UltraTears, GPL)
 
+Dropped as a parent on 2026-12-04: no more UltraTears sweeps, and the two items below are no longer pinned. The UltraTears-derived code we already have (interval hold, replay worker default, ability guard) stays, with its credits.
+
 main has not moved since 2026-11-17 apart from a Turkish README (11-27). dev holds 28 commits not in main (all 11-09..11-17). No open PRs. Forks: none ahead of kuraeow:main (Xarishark is behind). Different source tree (src/ against our runtime/), so every commit would be a rewrite, not a copy.
 
 | Commit | What | Decision |
@@ -54,6 +56,5 @@ GPL-derived commits in this sweep: none.
 
 ## Pinned (needs RE or a Deck/RTX A/B, not done here)
 - #1611 multi-gamepad switching (conflicts with our pad_thread; needs the pad code reconciled).
-- UltraTears 10f5182b (present no-wait) and d264c09f (uniform-update barriers): idea only, needs a profile of our present path and cube-map frame first.
 - senji830: LIB_PREBUILD_KEEP=0, pipe_skip budget by fps limit, replay_workers=auto.
 - New dev defaults to A/B on the Deck and Legion Go S: TOTK_DRAWCUT (default 1) and TOTK_FRAGSKIP (the "rcombo" work) now sit next to our feedback snapshots in vk_exec_draw.c; bind_dirty, usnap_hint stay off (dev default).
