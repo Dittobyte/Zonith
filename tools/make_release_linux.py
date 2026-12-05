@@ -212,6 +212,7 @@ def runtime_lib(out, llvm, sysroot, pgo):
     newest = sorted(pgo.items())[-1:]
     version = mr.lifted_version()
     rt = out / 'runtime'
+    newest = sorted(pgo.items())[-1:]
     for cpu, name in (('v3', 'libtotkrt.a'), ('v2', 'libtotkrt-v2.a')):
         build = CHECK / f'rtlib-{cpu}'
         shutil.rmtree(build, ignore_errors=True)
@@ -436,6 +437,25 @@ export PYTHONDONTWRITEBYTECODE=1
 export PYTHONNOUSERSITE=1
 export TCL_LIBRARY="$HERE/python/lib/tcl9.0"
 export TK_LIBRARY="$HERE/python/lib/tk9.0"
+# The game makes missing RomFS patch folders and a mod's UI layout copy with the bundled generator: its
+# build-cache/rebuild.txt names this AppImage, so it starts it with --make-romfs-patches first (runtime/romfs.c
+# prepare_tools).
+if [ "$1" = "--make-romfs-patches" ]; then
+    shift
+    exec "$HERE/python/bin/python3" "$HERE/tools/make_romfs_patches.py" "$@"
+fi
+# RecompLauncher's setup step (recomplauncher.json "prepare"): the setup without its window, on game/ beside AppRun in
+# the folder the launcher unpacked the AppImage to (installer/recomplauncher.py).
+if [ "$1" = "--launcher-prepare" ]; then
+    exec "$HERE/python/bin/python3" -m installer.recomplauncher "$@"
+fi
+# RecompLauncher's start (recomplauncher.json "start"): the game the setup built into game/, in its folder; exit code 2
+# without one, as TotK-Setup.exe --play (installer/launcher/launcher.c).
+if [ "$1" = "--play" ]; then
+    shift
+    [ -x "$HERE/game/totk" ] || exit 2
+    cd "$HERE/game" && exec ./totk "$@"
+fi
 exec "$HERE/python/bin/python3" -m installer.gui "$@"
 '''
 
@@ -453,6 +473,8 @@ Terminal=false
 def build_entry(out):
     (out / 'AppRun').write_text(APPRUN, encoding='utf-8')
     (out / 'AppRun').chmod(0o755)
+    # RecompLauncher reads it at the AppDir's top (docs/installer.md, "RecompLauncher")
+    shutil.copy2(ROOT / 'recomplauncher.json', out / 'recomplauncher.json')
     (out / 'totk-setup.desktop').write_text(DESKTOP, encoding='utf-8')
     shutil.copy2(out / 'runtime' / 'totk.png', out / 'totk-setup.png')
     (out / '.DirIcon').symlink_to('totk-setup.png')
@@ -547,7 +569,8 @@ def prove(out, cpu='v3'):
          '--sysroot', out / 'llvm' / 'sysroot', '--deps', out / 'runtime' / 'deps', '--runtime', out / 'runtime',
          '--runtime-lib', out / 'runtime' / ('libtotkrt-v2.a' if cpu == 'v2' else 'libtotkrt.a'),
          '--ninja', out / 'bin' / 'ninja', '--version', version,
-         '--gen', gen, '--out', chk, '--exefs', ext / 'exefs', '--romfs', ext / 'romfs', '--profile', chk / 'profile'],
+         '--gen', gen, '--out', chk, '--exefs', ext / 'exefs', '--romfs', ext / 'romfs', '--profile', chk / 'profile',
+         *(['--pgo', pgo] if (pgo := out / 'data' / f'pgo-{version}.profdata').is_file() else [])],
         env=env)
     print(f'prove: build {time.time() - t0:.0f} s')
     shutil.copy2(out / 'bin' / 'libSDL3.so.0', chk / 'libSDL3.so.0')

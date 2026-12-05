@@ -192,6 +192,7 @@ static int g_failed_flag() { return g_failed.load(std::memory_order_relaxed); }
 static int g_vk_ok;               // back end initialised for g_vk_fmt
 static VkFormat g_vk_fmt;
 static float g_font_scale;        // the scale of the uploaded font atlas; 0 when none is uploaded
+static char g_font_lang[16];      // the menu language whose system font the atlas merged first (menu_text_lang)
 static float g_style_scale;       // the scale the style was last sized for
 static ImGuiStyle g_base_style;   // the menu's style at 1080 lines
 static uint64_t g_last_ns;
@@ -335,13 +336,30 @@ static int fonts_up(float scale) {
     enum { N = sizeof kCjk / sizeof *kCjk };
     ImFontAtlas *fa = ImGui::GetIO().Fonts;
     fa->Clear();
+    // A whole pixel size. stb_truetype lays a glyph out at the size it is handed, and 26 * (1440 / 1080) = 34.67 puts
+    // every horizontal stem on a 0.67 pixel edge, which draws as a thin, washed-out line: on a 1440-line window with a
+    // 125% display (the usual 2K desktop) the whole menu reads light and fuzzy. Rounded, the stems keep their weight
+    // and every row gets the same line height. Oversampling stays on automatic (2 across under 36 px, 1 above), as it
+    // was.
+    const float px = floorf(26.0f * scale + 0.5f);
     ImFontConfig fc;
     fc.FontDataOwnedByAtlas = false;
-    fa->AddFontFromMemoryTTF((void *)roboto_ttf, (int)sizeof roboto_ttf, 26.0f * scale, &fc, kRanges);
+    fa->AddFontFromMemoryTTF((void *)roboto_ttf, (int)sizeof roboto_ttf, px, &fc, kRanges);
     uint8_t *data[N] = {};
     ImVector<ImWchar> ranges[N];
+    // The menu's own language first: Dear ImGui keeps the glyph that reached the atlas first ("Don't overwrite existing
+    // glyphs", imgui_draw.cpp). Japanese merged first drew every code point the Japanese and the Simplified Chinese
+    // fonts share (直, 者, 每, 骨 ...) in its Japanese shape in a Simplified Chinese menu.
+    const char *lang = menu_text_lang();
+    int order[N];
+    int n = 0;
+    for (int i = 0; i < N; i++)
+        if (!strcmp(kCjk[i].lang, lang)) order[n++] = i;
+    for (int i = 0; i < N; i++)
+        if (strcmp(kCjk[i].lang, lang)) order[n++] = i;
     int merged = 0;
-    for (int i = 0; i < N; i++) {
+    for (int pos = 0; pos < N; pos++) {
+        const int i = order[pos];
         char path[512];
         uint64_t size = 0;
         if (!plat_font_path(kCjk[i].lang, path, sizeof path) || !(data[i] = plat_file_read(path, &size))) continue;
@@ -369,16 +387,19 @@ static int fonts_up(float scale) {
         ImFontConfig mc;
         mc.MergeMode = true;
         mc.FontDataOwnedByAtlas = false;
-        fa->AddFontFromMemoryTTF(data[i], (int)size, 26.0f * scale, &mc, ranges[i].Data);
+        fa->AddFontFromMemoryTTF(data[i], (int)size, px, &mc, ranges[i].Data);
     }
     vk_queue_lock();   // the upload submits on the queue and waits for it
     int ok = ImGui_ImplVulkan_CreateFontsTexture();
     vk_queue_unlock();
+    const int tex_w = fa->TexWidth, tex_h = fa->TexHeight;
     fa->ClearInputData();   // the glyphs are in the texture: the font files and the pixels are not needed again
     fa->ClearTexData();
     for (uint8_t *d : data) free(d);
-    rt_log("menu: font atlas at %.1f px, language names from %d of %d system fonts", 26.0f * scale, merged, (int)N);
+    rt_log("menu: font atlas at %.1f px (26 x %.3f), texture %dx%d, menu language %s first, language names from %d of "
+           "%d system fonts", px, scale, tex_w, tex_h, lang, merged, (int)N);
     g_font_scale = ok ? scale : 0;
+    snprintf(g_font_lang, sizeof g_font_lang, "%s", lang);   // a catalog code, "zh-Hans" the longest
     return ok;
 }
 
@@ -510,8 +531,67 @@ static void row_window_size(void) {
 // start (romfs_folders_prepare: child processes, the menu does not wait), once per request: a request stays the same
 // for SETTLE_NS first, so stepping through the sizes starts none for the ones passed. The notes under the resolution
 // and the prompts say so (row_output_res, prompts_note); when it could not start they say that and offer a retry. The
-// file checks run only when the request changes, after a settings change (cfg_version).
+// file checks run when the request changes; a worker watches a request being made once a second.
 enum { SETTLE_NS = 1500000000 };
+// One persistent worker sleeps when idle. It never holds its lock across file checks; menu frames only try the
+// cached result once a second. A new request cancels the old result even if its file check was already in flight.
+static struct {
+    PlatMutex lock;
+    PlatCond wake;
+    bool started, active;
+    unsigned serial, result_serial, w, h;
+    const char *want;
+    int missing;
+} g_folder_check = {PLAT_MUTEX_INIT, PLAT_COND_INIT, false, false, 0, 0, 0, 0, nullptr, 0};
+
+static void folders_check_worker(void *) {
+    plat_mutex_lock(&g_folder_check.lock);
+    for (;;) {
+        while (!g_folder_check.active) plat_cond_wait(&g_folder_check.wake, &g_folder_check.lock);
+        unsigned serial = g_folder_check.serial, w = g_folder_check.w, h = g_folder_check.h;
+        const char *want = g_folder_check.want;
+        plat_mutex_unlock(&g_folder_check.lock);
+        int missing = romfs_folders_missing(w, h, want);
+        plat_mutex_lock(&g_folder_check.lock);
+        if (serial != g_folder_check.serial) continue;
+        g_folder_check.missing = missing;
+        g_folder_check.result_serial = serial;
+        if (!missing) g_folder_check.active = false;
+        uint64_t next = plat_now_ns() + 1000000000ull;
+        while (g_folder_check.active && serial == g_folder_check.serial) {
+            uint64_t at = plat_now_ns();
+            if (at >= next) break;
+            plat_cond_wait_ns(&g_folder_check.wake, &g_folder_check.lock, next - at);
+        }
+    }
+}
+
+static void folders_check_cancel(void) {
+    plat_mutex_lock(&g_folder_check.lock);
+    g_folder_check.serial++;
+    g_folder_check.active = false;
+    plat_cond_signal(&g_folder_check.wake);
+    plat_mutex_unlock(&g_folder_check.lock);
+}
+
+static bool folders_check_begin(unsigned w, unsigned h, const char *want) {
+    plat_mutex_lock(&g_folder_check.lock);
+    if (!g_folder_check.started) {
+        if (!plat_thread_spawn(folders_check_worker, nullptr, "folder-check", 0)) {
+            plat_mutex_unlock(&g_folder_check.lock);
+            rt_log("menu: could not start the folder completion worker");
+            return false;
+        }
+        g_folder_check.started = true;
+    }
+    g_folder_check.serial++;
+    g_folder_check.w = w, g_folder_check.h = h, g_folder_check.want = want;
+    g_folder_check.active = true;
+    plat_cond_signal(&g_folder_check.wake);
+    plat_mutex_unlock(&g_folder_check.lock);
+    return true;
+}
+
 static struct {
     unsigned seen;            // cfg_version of the last look at the settings
     char request[160];        // output_res|hud_width|prompts folder in the settings
@@ -521,12 +601,16 @@ static struct {
     uint64_t at;              // plat_now_ns from which request starts; 0 none waiting
     char asked[160];          // the request started last
     int started;              // for asked: 1 running, -1 failed to start
-} g_folders = {~0u, "", 0, 0, nullptr, 0, 0, "", 0};
+    uint64_t check_at;        // next completion check while the menu is open
+} g_folders = {~0u, "", 0, 0, nullptr, 0, 0, "", 0, 0};
 
 static void folders_start(void) {
     g_folders.at = 0;
     snprintf(g_folders.asked, sizeof g_folders.asked, "%s", g_folders.request);
     g_folders.started = romfs_folders_prepare(g_folders.w, g_folders.h, g_folders.want) ? 1 : -1;
+    if (g_folders.started > 0 && !folders_check_begin(g_folders.w, g_folders.h, g_folders.want))
+        g_folders.started = -1;
+    g_folders.check_at = plat_now_ns() + 1000000000ull;
 }
 
 // On every frame the menu lays out (now: start a waiting request at once, as the menu closes). 1 while a request
@@ -544,12 +628,26 @@ static int folders_tick(bool now) {
         char request[sizeof g_folders.request];
         snprintf(request, sizeof request, "%ux%u|%s|%s", s[0], s[1], cfg_value("TOTK_HUD_WIDTH"), want ? want : "");
         if (strcmp(request, g_folders.request)) {
+            folders_check_cancel();
             snprintf(g_folders.request, sizeof g_folders.request, "%s", request);
             unsigned w = s[0], h = s[1];
             g_folders.w = w, g_folders.h = h, g_folders.want = want;
             g_folders.missing = w && h ? romfs_folders_missing(w, h, want) : 0;
             g_folders.at = g_folders.missing && strcmp(request, g_folders.asked) && romfs_folders_can_prepare()
                                ? plat_now_ns() + SETTLE_NS : 0;
+            // Returning to the last launched request resumes its watcher without starting its generator twice.
+            if (g_folders.missing && !strcmp(request, g_folders.asked) && g_folders.started > 0 &&
+                !folders_check_begin(w, h, want))
+                g_folders.started = -1;
+        }
+    }
+    // Closed-menu frames do no completion work. The worker keeps watching, so reopening can take its cached result.
+    if (!now && g_folders.missing && g_folders.started > 0 &&
+        !strcmp(g_folders.asked, g_folders.request) && plat_now_ns() >= g_folders.check_at) {
+        if (plat_mutex_trylock(&g_folder_check.lock)) {
+            if (g_folder_check.result_serial == g_folder_check.serial) g_folders.missing = g_folder_check.missing;
+            plat_mutex_unlock(&g_folder_check.lock);
+            g_folders.check_at = plat_now_ns() + 1000000000ull;
         }
     }
     if (!g_folders.at || (!now && plat_now_ns() < g_folders.at)) return g_folders.at != 0;
@@ -2010,7 +2108,10 @@ extern "C" int menu_overlay_frame(uint64_t frame, const MenuTarget *t, const cha
     float scale = menu_scale(t->height);
     // Check if amiibo page requested font rebuild (e.g., after refreshing directory with new files)
     bool amiibo_rebuild = amiibo_check_font_rebuild();
-    if (!vk_up(t) || (g_font_scale != scale && !fonts_up(scale)) || (amiibo_rebuild && !fonts_up(scale))) {
+    // The atlas also follows the menu language: fonts_up merges that language's system font first, so its glyphs win
+    // on the code points two fonts share. A string compare per menu frame; the game's frame path never gets here.
+    bool font_stale = g_font_scale != scale || strcmp(g_font_lang, menu_text_lang()) != 0;
+    if (!vk_up(t) || ((font_stale || amiibo_rebuild) && !fonts_up(scale))) {
         rt_log("menu: Dear ImGui Vulkan back end set-up failed; the menu stays closed");
         g_failed.store(1);
         set_open(0);
