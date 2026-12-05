@@ -124,6 +124,9 @@ def run_steps(steps, ctx):
     rep = ctx.reporter
     ctx.steps = steps
     current = None
+    # state.py "last_run": written with the first save of this run, so a run killed outright leaves "running"
+    ctx.state['last_run'] = 'running'
+    result = 'failed'
     try:
         ctx.plan()
         rep.emit('plan', run=[s.id for s in steps if ctx.runs[s.id]],
@@ -147,18 +150,33 @@ def run_steps(steps, ctx):
             s.settle(ctx)
         ctx.state['release'] = ctx.layout.release
         ctx.state['complete'] = True   # state.py: what a program that starts the game reads
-        ctx.save()
-        return 'ok'
+        result = 'ok'
     except InstallError as e:
         rep.error(e.id, e.params, step=current)
-        return 'failed'
     except statefile.StateError as e:
         rep.error(e.id, {'path': str(e.path)}, step=current)
-        return 'failed'
     except KeyboardInterrupt:
         rep.log(f'cancelled during {current}')
-        return 'cancelled'
+        result = 'cancelled'
     except Exception as e:
         rep.log(traceback.format_exc())
         rep.error('internal', {'exception': type(e).__name__, 'detail': str(e)}, step=current)
-        return 'failed'
+    if result == 'ok':
+        ctx.state['last_run'] = 'ok'
+        try:
+            ctx.save()
+            return result
+        except OSError as e:
+            rep.error('internal', {'exception': type(e).__name__, 'detail': str(e)})
+            return 'failed'
+    # The file as the last finished step saved it, not this run's state in memory (a step may have changed it before it
+    # stopped). Only a run that saved at all ("running" on disk) marks it: one stopped by the check step (a wrong file
+    # picked, too little space) changed nothing, so the install keeps how its last run ended.
+    try:
+        saved = statefile.load(ctx.dest)
+        if saved and saved.get('last_run') == 'running':
+            saved['last_run'] = result
+            statefile.save(ctx.dest, saved)
+    except (OSError, statefile.StateError) as e:
+        rep.log(f'last_run not recorded: {e}')
+    return result

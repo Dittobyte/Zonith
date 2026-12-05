@@ -7,12 +7,14 @@ Every event has "type" and "t" (seconds since the start). Types:
     progress  step, phase, and done/total/unit (bytes, chunks, objects, shaders) when the amount is known
     space     dest, need, free (bytes on the install disk; with the temp folder on the same disk need includes it),
               temp, temp_need, temp_free, same_disk
-    warning   id, params
-    error     id, params, step (absent outside a step)
+    warning   id, params, message
+    error     id, params, message, step (absent outside a step)
     end       result: ok | failed | cancelled, seconds
 
-Text is never the payload: ids name a step ("step.<id>"), a phase ("phase.<step>.<phase>") or a message ("<id>"),
-and installer/text/en.json holds their English text with {param} placeholders. The log renders events with it.
+Ids carry the meaning: they name a step ("step.<id>"), a phase ("phase.<step>.<phase>") or a message ("<id>"), and
+installer/text/<lang>.json holds their text with {param} placeholders. The log renders events with the English one.
+"message" on warnings and errors is that English text already rendered, for a program that hosts the CLI without
+reading the catalogs (docs/installer.md, "Hosting the setup"); the window renders the id in its own language.
 """
 import json
 import os
@@ -109,10 +111,10 @@ class Reporter:
         return self.emit('progress', **fields)
 
     def warning(self, id, **params):
-        return self.emit('warning', id=id, params=params)
+        return self.emit('warning', id=id, params=params, message=render(self.catalog, id, params))
 
     def error(self, id, params, step=None):
-        fields = {'id': id, 'params': params}
+        fields = {'id': id, 'params': params, 'message': render(self.catalog, id, params)}
         if step:
             fields['step'] = step
         return self.emit('error', **fields)

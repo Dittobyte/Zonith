@@ -16,6 +16,7 @@ Release (docs/installer.md "Release layout"), root = the unpacked folder:
                             without one the game is built without a profile
     totk.ini.example
     VERSION                 the release version, one line
+    settings.json           the settings menu's totk.ini settings (tools/settings_manifest.py), for --describe
 
 Build kit (Windows release): the setup copies the release folder without TotK-Setup.exe into <install>/build-kit
 (KIT_ITEMS, steps.py Kit) and runs every later step from it, so the game's rebuild for its mods
@@ -52,7 +53,7 @@ KIT = 'build-kit'   # the build kit's folder in the install folder
 # What the build kit holds of a release folder (tools/make_release.py writes them): all but TotK-Setup.exe. licenses/
 # and THIRD_PARTY_NOTICES.md go along with the binaries they cover.
 KIT_ITEMS = ('python', 'llvm', 'runtime', 'bin', 'recomp', 'tools', 'data', 'installer', 'licenses',
-             'THIRD_PARTY_NOTICES.md', 'totk.ini.example', 'VERSION')
+             'THIRD_PARTY_NOTICES.md', 'totk.ini.example', 'VERSION', 'settings.json')
 # The temp folder inside the install folder, for a layout that names none (every release); the check step does not
 # count it when it requires an empty install folder. Linux keeps the name its installs already use.
 TEMP_IN_DEST = Path('build-cache', 'work') if WIN else Path('.setup-temp')

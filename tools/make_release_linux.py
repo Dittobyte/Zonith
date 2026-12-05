@@ -18,8 +18,9 @@ the .NET 10 SDK and Python 3.12+ with Pillow (.venv). The folder holds:
                runtime headers, the INSTALL_SIDE sources of build_game.py (compiled per install), totk.png (the window icon),
                deps/ (Vulkan headers 1.4.363, VMA, zstd built static; SDL3, Opus and libvpx come from the sysroot)
     bin/       totk_xlate (+ .id), hactool, ninja, libSDL3.so.0 (the sysroot's; the game finds it beside itself)
-    recomp/, tools/, data/, installer/, licenses/, THIRD_PARTY_NOTICES.md, totk.ini.example, VERSION
-    AppRun, totk-setup.desktop, totk-setup.png   the AppImage entry: python/bin/python3 -m installer.gui
+    recomp/, tools/, data/, installer/, licenses/, THIRD_PARTY_NOTICES.md, totk.ini.example, VERSION, settings.json
+    AppRun, totk-setup.desktop, totk-setup.png   the AppImage entry: python/bin/python3 -m installer.gui, or with
+               --cli first -m installer (the setup without its window, for a program that hosts it)
 
 --appimage packs the folder with appimagetool and the static type-2 runtime (no libfuse2 on the host). --prove compiles
 the generated C and links build/release-linux-check/totk with the folder's tools only, then runs the probes beside it.
@@ -456,6 +457,11 @@ if [ "$1" = "--play" ]; then
     [ -x "$HERE/game/totk" ] || exit 2
     cd "$HERE/game" && exec ./totk "$@"
 fi
+# --cli first: the setup without its window, for a program that hosts it (docs/installer.md, "Hosting the setup")
+if [ "$1" = "--cli" ]; then
+    shift
+    exec "$HERE/python/bin/python3" -m installer "$@"
+fi
 exec "$HERE/python/bin/python3" -m installer.gui "$@"
 '''
 
@@ -543,6 +549,7 @@ def check_bundle(out):
                  f'{r.stderr[-2000:]}')
     print(f'bundle check: the installer ran the host check from the folder and stopped at the game files '
           f'(exit {r.returncode})')
+    mr.check_describe(py, out, env, cwd='/')
     run([py, '-c', 'import tkinter as tk; from tkinter import font; '
          'root = tk.Tk(); root.withdraw(); '
          'fonts = [font.nametofont("TkDefaultFont"), font.Font(family="DejaVu Sans"), '

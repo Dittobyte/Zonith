@@ -18,6 +18,8 @@ cached in toolchain/release-dl/ and checked against the sha256 in PINS; a mismat
     data/pgo-<v>.profdata  build/pgo's execution profile of an update (tools/pgo.py) and its .json record: the
                install compiles that update's code and the runtime libraries with it
     VERSION    the repository's VERSION plus the commit, 0.1.0+973c626; the installer's release string
+    settings.json  the totk.ini settings of the game's settings menu, for a program that offers them itself
+               (tools/settings_manifest.py; `python -m installer --describe` prints it)
     TotK-Setup.exe  installer/launcher/launcher.c built with llvm/ (-mwindows): starts python/pythonw.exe -m installer.gui
                Everything else is the build kit the setup copies into the install folder (installer/layout.py KIT_ITEMS)
 
@@ -57,6 +59,7 @@ import build_game  # noqa: E402
 import build_xlate  # noqa: E402
 import check_content  # noqa: E402
 import pgo  # noqa: E402
+import settings_manifest  # noqa: E402
 import shader_list  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -463,6 +466,8 @@ def build_sources(out, pgo):
     shutil.copy2(ROOT / 'totk.ini.example', out / 'totk.ini.example')
     shutil.copy2(ROOT / 'THIRD_PARTY_NOTICES.md', out / 'THIRD_PARTY_NOTICES.md')
     (out / 'VERSION').write_text(version() + '\n', encoding='utf-8')
+    if settings_manifest.main(['--root', str(ROOT), '--out', str(out / 'settings.json')]):
+        sys.exit('settings.json: tools/settings_manifest.py failed (above)')
 
 
 # RecompLauncher runs this for recomplauncher.json's "prepare": the setup without its window (installer/recomplauncher.py)
@@ -565,10 +570,25 @@ def check_bundle(out):
     if not no_gpu and (errors != ['check.inputs_needed'] or not started or 'inputs' not in steps):
         sys.exit(f'bundle check: exit {r.returncode}, errors {errors}, release read {started}\n{r.stdout[-2000:]}\n{r.stderr[-2000:]}')
     print(f'bundle check: the installer ran the host check from the folder and stopped at the game files (exit {r.returncode})')
+    check_describe(py, out, env)
     r = subprocess.run([py, '-m', 'installer.gui', '--selftest'], cwd=out, env=env, capture_output=True, text=True, timeout=300)
     if r.returncode:
         sys.exit(f'bundle check: window selftest exit {r.returncode}\n{r.stdout[-2000:]}\n{r.stderr[-2000:]}')
     print('bundle check: the window built every screen in every language and closed')
+
+
+def check_describe(py, out, env, cwd=None):
+    """`python -m installer --describe` from the folder names its release and carries settings.json (the host's
+    contract, docs/installer.md "Hosting the setup")."""
+    r = subprocess.run([str(py), '-m', 'installer', '--describe', '--root', str(out)], cwd=cwd or out, env=env,
+                       capture_output=True, timeout=120)
+    try:
+        d = json.loads(r.stdout.decode('utf-8'))
+    except ValueError:
+        d = {}
+    if d.get('release') != (out / 'VERSION').read_text().strip() or not (d.get('settings') or {}).get('settings'):
+        sys.exit(f'bundle check: --describe exit {r.returncode}: {r.stdout[-2000:]!r} {r.stderr[-2000:]!r}')
+    print(f'bundle check: --describe gives the release and {len(d["settings"]["settings"])} settings')
 
 
 def sizes(out):

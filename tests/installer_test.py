@@ -138,6 +138,54 @@ class RunnerTest(unittest.TestCase):
         self.assertIs(r.state['complete'], True)         # a failed update keeps the game of release 1.0
         self.assertEqual(r.state['release'], '1.0')
 
+    def test_last_run_says_how_the_latest_run_ended(self):
+        r = self.bed.run(fail={'compile': 'error'})
+        self.assertEqual(r.state['last_run'], 'failed')
+        r = self.bed.run()
+        self.assertEqual(r.state['last_run'], 'ok')
+        r = self.bed.run(inputs={'extract': 'v2'}, fail={'prepare': 'cancel'})
+        self.assertEqual((r.state['last_run'], r.state['complete']), ('cancelled', True))
+        r = self.bed.run(fail={'check': 'error'})   # stopped before it saved: the folder keeps how the last run ended
+        self.assertEqual(r.state['last_run'], 'cancelled')
+        self.bed.run()
+        r = self.bed.run(fail={'check': 'error'})
+        self.assertEqual(r.state['last_run'], 'ok')
+        data = state.load(self.bed.dest)   # a run killed outright stops after a save made while it ran
+        data['last_run'] = 'running'
+        state.save(self.bed.dest, data)
+        self.assertEqual(self.bed.run().state['last_run'], 'ok')
+
+    def test_a_failed_run_keeps_the_state_its_last_finished_step_saved(self):
+        self.bed.run()
+
+        class Meddle(Fake):
+            def run(self, ctx):
+                ctx.state['inputs']['base'] = {'name': 'half-read'}
+                raise runner.InstallError('fake.failed', step=self.id)
+
+        steps_ = fake_steps()
+        steps_[1] = Meddle('extract')
+        bed = self.bed
+        layout = Layout(root=Path('.'), dev=True, release='1.0', python=Path('python'), tools=Path('tools'),
+                        recomp=Path('recomp'), llvm=Path('llvm'), deps=Path('deps'), runtime=Path('rt'),
+                        runtime_lib=Path('lib'), ninja=Path('ninja'), hactool=Path('hactool'), xlate=Path('xlate'))
+        options = SimpleNamespace(inputs={'extract': 'v2'}, fail={}, verify_ok={}, ran=[], verified=[], forced=[])
+        ctx = runner.Context(layout, bed.dest, bed.temp, Reporter(out=io.StringIO()), options,
+                             state=state.load(bed.dest))
+        self.assertEqual(runner.run_steps(steps_, ctx), 'failed')
+        saved = state.load(bed.dest)
+        self.assertEqual((saved['last_run'], saved['inputs']), ('failed', {}))
+
+    def test_error_and_warning_events_carry_the_english_text(self):
+        r = self.bed.run(fail={'compile': 'error'})
+        error = [e for e in r.events if e['type'] == 'error'][0]
+        self.assertEqual(error['message'], Reporter().catalog.get('fake.failed', 'fake.failed'))
+        out = io.StringIO()
+        Reporter(out=out).warning('state.output_changed', step='lift')
+        event = json.loads(out.getvalue())
+        self.assertIn('lift', event['message'])
+        self.assertNotIn('{', event['message'])
+
     def test_a_state_without_complete_gets_it_from_the_next_finished_run(self):
         self.bed.run()
         data = state.load(self.bed.dest)
@@ -771,6 +819,49 @@ class CompileLockedTest(unittest.TestCase):
             self.assertIn('compile.exe_locked', text, path.name)
             self.assertIn('{path}', text['compile.exe_locked'], path.name)
             self.assertIn('{log}', text['compile.exe_locked'], path.name)
+
+
+class HostTest(unittest.TestCase):
+    """The CLI as a program that hosts the setup runs it (docs/installer.md, "Hosting the setup")."""
+
+    @staticmethod
+    def cli(*args, cwd=ROOT):
+        # no PYTHONIOENCODING or PYTHONUTF8: a host passes none, and a Windows pipe defaults to the ANSI code page
+        env = {k: v for k, v in os.environ.items() if not k.startswith('PYTHON')}
+        return subprocess.run([sys.executable, '-m', 'installer', *map(str, args)], cwd=cwd, env=env,
+                              capture_output=True, timeout=300)
+
+    def test_describe(self):
+        r = self.cli('--describe')
+        self.assertEqual(r.returncode, 0, r.stderr.decode('utf-8', 'replace'))
+        d = json.loads(r.stdout.decode('utf-8'))
+        self.assertEqual(d['format'], 1)
+        self.assertEqual(d['release'], layouts.find(ROOT).release)
+        flags = {i['name']: i for i in d['inputs']}
+        self.assertEqual([n for n, i in flags.items() if i['first_install']], ['base', 'update', 'keys', 'lang', 'dest'])
+        self.assertEqual((flags['keys']['kind'], flags['firmware']['kind'], flags['lang']['kind'],
+                          flags['dlss']['kind']), ('file', 'folder', 'language', 'switch'))
+        self.assertNotIn('describe', flags)
+        self.assertEqual(d['steps'], [s.id for s in steps.all_steps()])
+        self.assertEqual(d['languages'], list(ini.LANGUAGES))
+        self.assertIn('step.compile', d['text']['de'])
+        self.assertFalse([k for k in d['text']['en'] if k.startswith(('ui.', 'launcher.'))])
+        self.assertEqual(d['install']['state'], state.NAME)
+        self.assertTrue(any(s['key'] == 'fullscreen' and s['menu'] for s in d['settings']['settings']))
+
+    def test_events_are_utf8_and_dest_is_required(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / 'Zelda Ü 测试'
+            r = self.cli('--lang', 'en-US', '--dest', dest, '--temp', Path(tmp) / 'temp')
+            events = [json.loads(line) for line in r.stdout.decode('utf-8').splitlines() if line.startswith('{')]
+            self.assertEqual(events[0]['type'], 'start')
+            self.assertEqual(events[0]['dest'], str(dest.resolve()))
+            self.assertEqual((events[-1]['type'], r.returncode), ('end', 1))
+            self.assertTrue(all(e['message'] for e in events if e['type'] == 'error'))
+            self.assertFalse(dest.exists())
+        r = self.cli('--lang', 'en-US')
+        self.assertEqual(r.returncode, 2)
+        self.assertEqual(json.loads(r.stdout)['id'], 'cli.usage')
 
 
 class IniTest(unittest.TestCase):

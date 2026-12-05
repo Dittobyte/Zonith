@@ -39,8 +39,8 @@ The install folder (`main.c` `portable_paths()` reads this layout; it stays port
   mods/                          the player's mods, one folder per mod (created by the menu's "Open mods folder")
   logs/                          totk.log of the last run, totk.1.log to totk.4.log of the runs before it
   shader and pipeline caches     prepared by the setup; shader-cache/shader-cache.pack holds the translations
-  totk-install.json              what built this folder: release version, whether a setup run finished, input
-                                 hashes, finished steps
+  totk-install.json              what built this folder: release version, whether a setup run finished, how the
+                                 last run ended, input hashes, finished steps
   build-kit/                     Windows: the release folder without TotK-Setup.exe (about 0.65 GB); the game's rebuild
                                  for code mods runs the setup window from it
   build-cache/                   what the rebuild built in (cheats.status, exefs.status, plugins.status), rebuild.txt,
@@ -163,6 +163,82 @@ install folder as the working folder. Otherwise, or when its setup is newer than
 which starts filled in with that folder. These two files, the two entries and the game's file name stay as they are
 across releases.
 
+`last_run` in `totk-install.json` says how the latest run on the folder ended: `running` (from its first save until
+it ends, and for good when its process was killed), `ok`, `failed` or `cancelled` (stopped after its check step
+passed; a run the check stops changes nothing and leaves the entry as it was). `complete` stays true after a
+failed or cancelled run, which may have replaced files before it stopped (another update file, a cancelled rebuild for
+mods), so a program that wants to tell "built and current" from "needs the setup" reads all three:
+
+| State | Meaning |
+|---|---|
+| no `totk-install.json`, or `complete` false | not built: run the setup |
+| `complete` true (absent: `totk.exe` exists) and the game file there | built: the game starts |
+| built, `last_run` `ok` or absent, and `release` equal to the setup's release (`VERSION`, or `release` of `--describe`) | current |
+| built, `last_run` `failed`, `cancelled` or `running` (no setup running) | the game may still start; offer the setup again |
+
+Compare `release` for equality only: it is the version plus the commit (`0.6.0+5df9f808`), not an ordered number.
+
+## Hosting the setup
+
+A program that does the setup, the settings and the paths itself (the Dittobyte launcher) runs the setup's command
+line in place of its window. `TotK-Setup.exe` is not the entry for that: it is a window-subsystem stub that ignores its
+arguments, starts the window and returns at once.
+
+**Starting it.** Windows: the unpacked `TotK-Setup-<version>-windows.zip`, run as
+`<setup>\python\python.exe -m installer <options>` with `<setup>` as the working folder, created with
+`CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW` (its `._pth` puts the setup folder on `sys.path`; the release build's
+bundle check runs it this way). Linux: `TotK-Setup-x86_64.AppImage --cli <options>`, in a session of its own; `--cli`
+as the first argument makes `AppRun` start `python3 -m installer` instead of the window. The setup needs the desktop's
+`DISPLAY` or `WAYLAND_DISPLAY` there (preparing the shaders opens a window).
+
+**What it needs.** `python -m installer --describe` (`TotK-Setup-x86_64.AppImage --cli --describe`) prints one JSON
+object and exits 0 (`installer/host.py`): `release`, the options (`inputs`: flag, kind `file`, `folder`, `language`
+or `switch`, whether a first install needs it), the game languages and those that need the firmware folder, the step
+ids, the exit codes, the setup's message catalogs without the window's own lines (`text`, every window language), the
+install folder's layout (`install`: state file, `totk.ini`, game file, `profile`, `logs`, `mods`, `build-kit`) and the
+settings (below). A first install takes `--base`, `--update`, `--keys`, `--lang` and `--dest`, plus `--firmware` for
+Korean or Chinese text; a resume, update or repair only `--dest`. The window ticks `--dlss` by default and `--fsr`
+with an AMD display adapter; the CLI downloads neither unless asked.
+
+**Progress.** stdout carries one JSON event per line, UTF-8 whatever the console's code page; a line that does not
+start with `{` is not an event (stderr carries tracebacks). The types and fields are those of "Command line" below;
+`warning` and `error` add `message`, the English text, and `text` of `--describe` renders any id in another language:
+its strings hold Python `str.format` placeholders (`{name}`) filled from the event's `params`, plus `{game_exe}`, the
+game's file name (`install.game`).
+There is no overall percentage: the start event lists the steps, the plan event the ones that will run, `step` events
+start and end them, and `progress` gives `done`/`total` of the running phase when its size is known. The exit code is
+the result (0 done, 1 failed, 2 bad command line, 3 cancelled); a killed process writes no `end`.
+
+**Cancel.** Ctrl+Break to the setup's process group on Windows (a program without a console attaches to the child's
+first, as `installer/guilogic.py` `send_break` does), SIGTERM to its process group elsewhere. The setup records what
+finished and exits 3; the next run resumes. A process killed outright resumes too, from its last finished step; kill
+the whole process tree (a job object on Windows, the process group elsewhere), as the compiler, Ninja and `totk.exe`
+that the steps run would otherwise keep running and hold files of the install.
+
+**Settings.** `settings` of `--describe` is `settings.json` of the release folder (also in `build-kit/` of a Windows
+install), generated by `tools/make_release.py` from the game's own code (`tools/settings_manifest.py`): runtime/cfg.c
+holds each key's default, accepted values and whether it applies at once (`live`) or at the next start (`restart`);
+runtime/ui/menu.cpp the tabs, groups and rows of the settings menu in its order; runtime/ui_text.c their texts in every
+menu language. Each entry has `key` (the `totk.ini` name), `env` (the `TOTK_` variable that overrides the file),
+`section`, `type` (`bool`, `int`, `float`, `choice`, `string`), `default` (`""`: none, the game picks for the machine),
+`range` (what `totk.ini` accepts), `slider` and `step` (what the menu's slider spans and steps by), `choices` (value and label; value `""` is the key unset), `device_defaults` (the Steam Deck and
+Legion Go S profiles' values), `tab`, `group`, `label` and `help`. `menu` false marks a key the menu does not show; a
+host shows the others. The menu hides some rows while another setting makes them moot (the DLSS rows while
+`scene_upscaler = off`) and lets some rows set others (the colour preset writes the four colour values); the manifest
+lists every row and the keys alone. The key bindings (`bind_*`, the Controls tab's own page) are not in it.
+
+A host writes `totk.ini` beside the game as `runtime/cfg.c` `cfg_save` does: change the last active line of the key,
+or add `key = value` under its `section` (after the commented example line of the key when the section has one; the
+section at the end of the file when missing), and keep every other line. Keys are case-insensitive, the last non-empty
+line of a key wins whatever its section, an empty value means the default, and removing the line resets it. The game
+reads the file at start and writes it when its own menu changes a setting, so a host writes it while the game is
+closed. The setup writes `lang` on every run.
+
+**Paths.** Saves are in `profile/`, the game's logs in `logs/` (`totk.log`, then `totk.1.log` to `totk.4.log`), mods
+in `mods/`, all in the install folder; the setup's own log is in `<temp>/logs/` (the `log` of the start event). The
+CLI does not write the window's `setup.json`: a host keeps its own record of the install folder. A code mod still
+makes the game run its rebuild through the setup window of `build-kit/` ("Rebuilding for the mods").
+
 ## Rebuilding for the mods
 
 The generated C and the objects stay in the temp folder, inside the install folder. The next lift lifts again only the
@@ -196,7 +272,8 @@ once on the install folder writes the new one.
 `installer/` (stdlib only; `installer/layout.py` maps the release folder and, in a repository, the dev toolchain):
 
 ```
-python -m installer --base FILE --update FILE --keys FILE --lang CODE --dest DIR [--firmware DIR] [--root DIR] [--temp DIR] [--verify]
+python -m installer --base FILE --update FILE --keys FILE --lang CODE --dest DIR [--firmware DIR] [--root DIR] [--temp DIR] [--verify] [--dlss] [--fsr]
+python -m installer --describe
 ```
 
 - On a folder with `totk-install.json` only `--dest` is needed; the game files only when the extraction must run again.
@@ -205,7 +282,9 @@ python -m installer --base FILE --update FILE --keys FILE --lang CODE --dest DIR
   Chinese text, and only when `shared-fonts/` is not already in the install folder.
 - stdout: one JSON event per line, types `start`, `plan`, `step` (started, done, skipped), `progress` (step, phase,
   done/total/unit), `space` (bytes needed and free on the install disk and the temp disk), `warning`, `error`, `end` (`installer/events.py`). Messages are ids with parameters;
-  `installer/text/en.json` holds their English text. The human-readable log goes to `<temp>/logs/`.
+  `installer/text/en.json` holds their English text, which `warning` and `error` also carry as `message`. The
+  human-readable log goes to `<temp>/logs/`. stdout is UTF-8 whatever the console's code page.
+- `--describe` prints what a program that hosts the setup needs, as one JSON object ("Hosting the setup").
 - Exit codes: 0 done, 1 failed, 2 bad command line, 3 cancelled. The window cancels with Ctrl+Break to the
   installer's process group.
 - Each step records a key over its inputs (runner.py). A step with the recorded key and intact output is skipped, so
@@ -229,7 +308,8 @@ python -m installer --base FILE --update FILE --keys FILE --lang CODE --dest DIR
 - `tests/installer_gui_test.py`: event model, form, catalogs, cancel, the display scale, the self-closing window and
   one end-to-end run of the CLI in `--verify` mode (needs `build/install-test` and `build/extracted/v121`; see its
   docstring).
-- `tests/installer_test.py`: bookkeeping with fake steps. `tests/installer_e2e.py`: a dev-mode run with the files of
+- `tests/installer_test.py`: bookkeeping with fake steps, `--describe` and the CLI's UTF-8 events.
+  `tests/settings_manifest_test.py`: the settings manifest reads every row of the menu. `tests/installer_e2e.py`: a dev-mode run with the files of
   `config.local.toml`.
 
 ## Release layout
@@ -250,6 +330,7 @@ data/                 shader_list.tsv (MacNativeGames, MIT); pgo-<ver>.profdata 
                       update's code and the runtime libraries compile with (pgo.md)
 THIRD_PARTY_NOTICES.md
 totk.ini.example, VERSION  the default ini; the release string (the repository's VERSION plus the commit)
+settings.json         the settings menu's totk.ini settings (tools/settings_manifest.py, "Hosting the setup")
 ```
 
 - SDL3 comes from the upstream release, not MSYS2: MSYS2's DLL imports the LGPL libiconv.
@@ -279,9 +360,10 @@ Xft against the sniper sysroot so Russian text uses system TrueType fonts. The s
 `libSDL3.so.0` beside it. The folder inside the AppImage:
 
 ```
-AppRun                starts python/bin/python3 -m installer.gui (no bytecode written into the read-only mount)
+AppRun                starts python/bin/python3 -m installer.gui (no bytecode written into the read-only mount), or
+                      -m installer with --cli as the first argument
 totk-setup.desktop, totk-setup.png
-installer/, recomp/, tools/, data/, licenses/, THIRD_PARTY_NOTICES.md, totk.ini.example, VERSION   as on Windows,
+installer/, recomp/, tools/, data/, licenses/, THIRD_PARTY_NOTICES.md, totk.ini.example, VERSION, settings.json   as on Windows,
                       the execution profiles in data/ included (make_release_linux.py --no-pgo leaves them out)
 python/               python-build-standalone 3.14 (with tkinter) + the installer's packages; a .pth puts the folder,
                       tools/ and recomp/ on sys.path
