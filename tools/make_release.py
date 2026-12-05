@@ -18,6 +18,8 @@ cached in toolchain/release-dl/ and checked against the sha256 in PINS; a mismat
     data/pgo-<v>.profdata  build/pgo's execution profile of an update (tools/pgo.py) and its .json record: the
                install compiles that update's code and the runtime libraries with it
     VERSION    the repository's VERSION plus the commit, 0.1.0+973c626; the installer's release string
+    settings.json  the totk.ini settings of the game's settings menu, for a program that offers them itself
+               (tools/settings_manifest.py; `python -m installer --describe` prints it)
     TotK-Setup.exe  installer/launcher/launcher.c built with llvm/ (-mwindows): starts python/pythonw.exe -m installer.gui
                Everything else is the build kit the setup copies into the install folder (installer/layout.py KIT_ITEMS)
 
@@ -57,6 +59,7 @@ import build_game  # noqa: E402
 import build_xlate  # noqa: E402
 import check_content  # noqa: E402
 import pgo  # noqa: E402
+import settings_manifest  # noqa: E402
 import shader_list  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -463,6 +466,8 @@ def build_sources(out, pgo):
     shutil.copy2(ROOT / 'totk.ini.example', out / 'totk.ini.example')
     shutil.copy2(ROOT / 'THIRD_PARTY_NOTICES.md', out / 'THIRD_PARTY_NOTICES.md')
     (out / 'VERSION').write_text(version() + '\n', encoding='utf-8')
+    if settings_manifest.main(['--root', str(ROOT), '--out', str(out / 'settings.json')]):
+        sys.exit('settings.json: tools/settings_manifest.py failed (above)')
 
 
 # RecompLauncher runs this for recomplauncher.json's "prepare": the setup without its window (installer/recomplauncher.py)
