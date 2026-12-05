@@ -19,7 +19,8 @@ the .NET 10 SDK and Python 3.12+ with Pillow (.venv). The folder holds:
                deps/ (Vulkan headers 1.4.363, VMA, zstd built static; SDL3, Opus and libvpx come from the sysroot)
     bin/       totk_xlate (+ .id), hactool, ninja, libSDL3.so.0 (the sysroot's; the game finds it beside itself)
     recomp/, tools/, data/, installer/, licenses/, THIRD_PARTY_NOTICES.md, totk.ini.example, VERSION, settings.json
-    AppRun, totk-setup.desktop, totk-setup.png   the AppImage entry: python/bin/python3 -m installer.gui
+    AppRun, totk-setup.desktop, totk-setup.png   the AppImage entry: python/bin/python3 -m installer.gui, or with
+               --cli first -m installer (the setup without its window, for a program that hosts it)
 
 --appimage packs the folder with appimagetool and the static type-2 runtime (no libfuse2 on the host). --prove compiles
 the generated C and links build/release-linux-check/totk with the folder's tools only, then runs the probes beside it.
@@ -455,6 +456,11 @@ if [ "$1" = "--play" ]; then
     shift
     [ -x "$HERE/game/totk" ] || exit 2
     cd "$HERE/game" && exec ./totk "$@"
+fi
+# --cli first: the setup without its window, for a program that hosts it (docs/installer.md, "Hosting the setup")
+if [ "$1" = "--cli" ]; then
+    shift
+    exec "$HERE/python/bin/python3" -m installer "$@"
 fi
 exec "$HERE/python/bin/python3" -m installer.gui "$@"
 '''

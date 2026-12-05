@@ -6,8 +6,12 @@ in the user site shadows the project's own installer package and the window fail
 The test reads the export lines from AppRun, then runs Python with that environment against a fake user site holding
 a shadowing `installer` package (no `gui`) and a fake bundle holding the real layout. The bundle is added the way
 totk-release.pth adds it, after the user site, so the user site wins unless AppRun turns it off.
+
+Then, where a POSIX sh exists: a leading --cli runs `-m installer` with the other arguments, and every other command
+line (the rebuild's --rebuild DIR) still runs the window.
 """
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -65,3 +69,27 @@ with tempfile.TemporaryDirectory() as tmp:
 assert line in lines, f'AppRun does not set {line!r}; AppRun lines: {lines}'
 
 print('AppRun sets PYTHONNOUSERSITE=1 and bundled installer.gui imports past a user-site shadow')
+
+# A leading --cli starts the CLI (a host's headless setup); everything else, the rebuild's `$APPIMAGE --rebuild DIR`
+# included, still starts the window. The bundled python3 is a stand-in that prints the arguments it got.
+sh = shutil.which('sh')
+if sh is None:
+    print('AppRun --cli: no sh here, not checked')
+    sys.exit(0)
+with tempfile.TemporaryDirectory() as tmp:
+    tmp = Path(tmp)
+    (tmp / 'AppRun').write_bytes(make_release_linux.APPRUN.encode('utf-8'))
+    (tmp / 'python' / 'bin').mkdir(parents=True)
+    (tmp / 'python' / 'bin' / 'python3').write_bytes(b'#!/bin/sh\necho "$@"\n')
+    os.chmod(tmp / 'python' / 'bin' / 'python3', 0o755)
+
+    def apprun(*args):
+        r = subprocess.run([sh, str(tmp / 'AppRun'), *args], capture_output=True, text=True, cwd=tmp)
+        assert r.returncode == 0, r.stderr
+        return r.stdout.strip()
+
+    got = apprun('--cli', '--dest', 'my folder', '--describe')
+    assert got == '-m installer --dest my folder --describe', got
+    got = apprun('--rebuild', '/games/totk')
+    assert got == '-m installer.gui --rebuild /games/totk', got
+print('AppRun --cli starts the CLI with the remaining arguments; other arguments still start the window')
