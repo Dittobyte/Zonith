@@ -138,6 +138,28 @@ class RunnerTest(unittest.TestCase):
         self.assertIs(r.state['complete'], True)         # a failed update keeps the game of release 1.0
         self.assertEqual(r.state['release'], '1.0')
 
+    def test_last_run_says_how_the_latest_run_ended(self):
+        r = self.bed.run(fail={'compile': 'error'})
+        self.assertEqual(r.state['last_run'], 'failed')
+        r = self.bed.run()
+        self.assertEqual(r.state['last_run'], 'ok')
+        r = self.bed.run(inputs={'extract': 'v2'}, fail={'prepare': 'cancel'})
+        self.assertEqual((r.state['last_run'], r.state['complete']), ('cancelled', True))
+        data = state.load(self.bed.dest)   # a run killed outright stops after a save made while it ran
+        data['last_run'] = 'running'
+        state.save(self.bed.dest, data)
+        self.assertEqual(self.bed.run().state['last_run'], 'ok')
+
+    def test_error_and_warning_events_carry_the_english_text(self):
+        r = self.bed.run(fail={'compile': 'error'})
+        error = [e for e in r.events if e['type'] == 'error'][0]
+        self.assertEqual(error['message'], Reporter().catalog.get('fake.failed', 'fake.failed'))
+        out = io.StringIO()
+        Reporter(out=out).warning('state.output_changed', step='lift')
+        event = json.loads(out.getvalue())
+        self.assertIn('lift', event['message'])
+        self.assertNotIn('{', event['message'])
+
     def test_a_state_without_complete_gets_it_from_the_next_finished_run(self):
         self.bed.run()
         data = state.load(self.bed.dest)

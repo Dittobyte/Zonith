@@ -124,6 +124,9 @@ def run_steps(steps, ctx):
     rep = ctx.reporter
     ctx.steps = steps
     current = None
+    # state.py "last_run": written with the first save of this run, so a run killed outright leaves "running"
+    ctx.state['last_run'] = 'running'
+    result = 'failed'
     try:
         ctx.plan()
         rep.emit('plan', run=[s.id for s in steps if ctx.runs[s.id]],
@@ -147,18 +150,26 @@ def run_steps(steps, ctx):
             s.settle(ctx)
         ctx.state['release'] = ctx.layout.release
         ctx.state['complete'] = True   # state.py: what a program that starts the game reads
-        ctx.save()
-        return 'ok'
+        result = 'ok'
     except InstallError as e:
         rep.error(e.id, e.params, step=current)
-        return 'failed'
     except statefile.StateError as e:
         rep.error(e.id, {'path': str(e.path)}, step=current)
-        return 'failed'
     except KeyboardInterrupt:
         rep.log(f'cancelled during {current}')
-        return 'cancelled'
+        result = 'cancelled'
     except Exception as e:
         rep.log(traceback.format_exc())
         rep.error('internal', {'exception': type(e).__name__, 'detail': str(e)}, step=current)
-        return 'failed'
+    ctx.state['last_run'] = result
+    # A run that stopped before its first save (the check step of a first install) leaves no folder behind
+    if result == 'ok' or (ctx.dest / statefile.NAME).is_file():
+        try:
+            ctx.save()
+        except OSError as e:
+            if result == 'ok':
+                rep.error('internal', {'exception': type(e).__name__, 'detail': str(e)})
+                result = 'failed'
+            else:
+                rep.log(f'last_run not recorded: {e}')
+    return result
