@@ -127,6 +127,7 @@ def run_steps(steps, ctx):
     # state.py "last_run": written with the first save of this run, so a run killed outright leaves "running"
     ctx.state['last_run'] = 'running'
     result = 'failed'
+    saved_once = False   # this run wrote the file: only then does it mark how it ended
     try:
         ctx.plan()
         rep.emit('plan', run=[s.id for s in steps if ctx.runs[s.id]],
@@ -145,6 +146,7 @@ def run_steps(steps, ctx):
                 ctx.state['steps'][s.id] = {'key': ctx.keys[s.id], 'release': ctx.layout.release,
                                             'finished': now_utc(), 'seconds': seconds, **fields}
             ctx.save()   # the first save, after the check, creates the install folder
+            saved_once = True
             rep.step(s.id, 'done', seconds=seconds)
             current = None
             s.settle(ctx)
@@ -168,15 +170,21 @@ def run_steps(steps, ctx):
             return result
         except OSError as e:
             rep.error('internal', {'exception': type(e).__name__, 'detail': str(e)})
-            return 'failed'
+            result = 'failed'
+        except KeyboardInterrupt:   # the break handler is still on: a cancel during the last save is a cancel
+            rep.log('cancelled while saving')
+            result = 'cancelled'
     # The file as the last finished step saved it, not this run's state in memory (a step may have changed it before it
-    # stopped). Only a run that saved at all ("running" on disk) marks it: one stopped by the check step (a wrong file
-    # picked, too little space) changed nothing, so the install keeps how its last run ended.
+    # stopped). Only a run that saved at all marks it (saved_once, not "running" on disk, which a killed earlier run also
+    # leaves): one stopped by the check step (a wrong file picked, too little space) changed nothing, so the install keeps
+    # how its last run ended.
+    if not saved_once:
+        return result
     try:
         saved = statefile.load(ctx.dest)
-        if saved and saved.get('last_run') == 'running':
+        if saved:
             saved['last_run'] = result
             statefile.save(ctx.dest, saved)
-    except (OSError, statefile.StateError) as e:
-        rep.log(f'last_run not recorded: {e}')
+    except (OSError, statefile.StateError, KeyboardInterrupt) as e:
+        rep.log(f'last_run not recorded: {e!r}')
     return result
