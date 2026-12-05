@@ -549,6 +549,7 @@ def check_bundle(out):
                  f'{r.stderr[-2000:]}')
     print(f'bundle check: the installer ran the host check from the folder and stopped at the game files '
           f'(exit {r.returncode})')
+    mr.check_describe(py, out, env, cwd='/')
     run([py, '-c', 'import tkinter as tk; from tkinter import font; '
          'root = tk.Tk(); root.withdraw(); '
          'fonts = [font.nametofont("TkDefaultFont"), font.Font(family="DejaVu Sans"), '

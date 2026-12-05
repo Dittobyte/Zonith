@@ -570,10 +570,25 @@ def check_bundle(out):
     if not no_gpu and (errors != ['check.inputs_needed'] or not started or 'inputs' not in steps):
         sys.exit(f'bundle check: exit {r.returncode}, errors {errors}, release read {started}\n{r.stdout[-2000:]}\n{r.stderr[-2000:]}')
     print(f'bundle check: the installer ran the host check from the folder and stopped at the game files (exit {r.returncode})')
+    check_describe(py, out, env)
     r = subprocess.run([py, '-m', 'installer.gui', '--selftest'], cwd=out, env=env, capture_output=True, text=True, timeout=300)
     if r.returncode:
         sys.exit(f'bundle check: window selftest exit {r.returncode}\n{r.stdout[-2000:]}\n{r.stderr[-2000:]}')
     print('bundle check: the window built every screen in every language and closed')
+
+
+def check_describe(py, out, env, cwd=None):
+    """`python -m installer --describe` from the folder names its release and carries settings.json (the host's
+    contract, docs/installer.md "Hosting the setup")."""
+    r = subprocess.run([str(py), '-m', 'installer', '--describe', '--root', str(out)], cwd=cwd or out, env=env,
+                       capture_output=True, timeout=120)
+    try:
+        d = json.loads(r.stdout.decode('utf-8'))
+    except ValueError:
+        d = {}
+    if d.get('release') != (out / 'VERSION').read_text().strip() or not (d.get('settings') or {}).get('settings'):
+        sys.exit(f'bundle check: --describe exit {r.returncode}: {r.stdout[-2000:]!r} {r.stderr[-2000:]!r}')
+    print(f'bundle check: --describe gives the release and {len(d["settings"]["settings"])} settings')
 
 
 def sizes(out):
