@@ -35,7 +35,9 @@ class ManifestTest(unittest.TestCase):
                 self.assertIn(c['value'], [''] + values.split('|'), key)
 
     def test_every_row_of_the_menu_is_read(self):
-        shown = set(re.findall(r'"TOTK_([A-Z0-9_]+)"\s*,\s*UI_[A-Z0-9_]+', self.menu))
+        # every page of the menu, also those in files of their own (a row there would need reading too)
+        pages = ''.join(p.read_text(encoding='utf-8') for p in sorted((ROOT / 'runtime' / 'ui').glob('*.cpp')))
+        shown = set(re.findall(r'"TOTK_([A-Z0-9_]+)"\s*,\s*UI_[A-Z0-9_]+', pages))
         found = {s['key'].upper() for s in self.m['settings'] if s['menu']}
         self.assertEqual(found, shown)
         self.assertGreater(len(found), 100)
@@ -58,6 +60,8 @@ class ManifestTest(unittest.TestCase):
                          [('mailbox', 'Mailbox'), ('fifo', 'VSync'), ('immediate', 'Immediate')])
         s = self.by_key['color_gamma']
         self.assertEqual((s['type'], s['range'], s['step'], s['group']), ('float', [0.8, 1.2], 0.02, 'color'))
+        s = self.by_key['flight_spike_ms']   # the slider spans less than totk.ini accepts
+        self.assertEqual((s['range'], s['slider']), ([0, 60000], [20, 1000]))
         s = self.by_key['astc_bc']   # an empty default: the first name is the key unset
         self.assertEqual([c['value'] for c in s['choices']], ['', '0', '1'])
         self.assertEqual((self.by_key['walk_key']['type'], self.by_key['fps60']['menu']), ('string', False))

@@ -12,8 +12,9 @@ Read from the code that owns each fact, so the file cannot say other than the ga
                          its arguments; rows in helper functions are found by following the calls from each tab
     runtime/ui_text.c    the text of those ids in every menu language
 
-Every metas[] key is listed. "menu": false marks a key the menu does not show (an older key, a value the game writes
-itself, a test switch); a host shows only the menu ones. Choices carry the menu's names where the row names them
+Every metas[] key is listed. "menu": false marks a key no row of the menu shows (an older key, a value the game writes
+itself such as the Amiibo page's folder, a test switch); a host shows only the menu ones. "range" is what totk.ini
+accepts, "slider" what the menu's slider spans. Choices carry the menu's names where the row names them
 (opt_choice), else none: the menu builds those lists at run time (window sizes, GPUs, audio devices). The menu hides
 some rows while another setting makes them moot (the DLSS rows while scene_upscaler = off); the file lists them all.
 The key bindings (bind_*, the Controls tab's own page) are not in metas[] and not here.
@@ -246,10 +247,10 @@ def walk(name, funcs, arrays, tab, out, stack=()):
             if what.group(1) == 'opt_choice' and args[2] in local:
                 row['names'] = local[args[2]]
             if what.group(1) == 'opt_slider':
-                row['range'] = [number(args[2]), number(args[3])]
+                row['slider'] = [number(args[2]), number(args[3])]
                 if len(args) > 5 and number(args[5]) is not None:
                     row['step'] = number(args[5])
-            if what.group(1) == 'opt_toggle' and len(args) > 4 and args[4] == 'true':
+            if what.group(1) == 'opt_toggle' and len(args) > 3 and args[3] == 'true':   # (key, label, desc, inverted)
                 row['inverted'] = True
             out.append(row)
 
@@ -333,6 +334,8 @@ def build(root=ROOT):
             s['range'] = [float(lo), float(hi)] if s['type'] == 'float' else [int(lo), int(hi)]
             if step is not None:
                 s['step'] = step
+            if row and row.get('slider'):   # the menu's slider can span less than totk.ini accepts
+                s['slider'] = row['slider']
         elif values and s['type'] == 'choice':
             vals = values.split('|')
             names = row.get('names') if row else None
