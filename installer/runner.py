@@ -161,15 +161,22 @@ def run_steps(steps, ctx):
     except Exception as e:
         rep.log(traceback.format_exc())
         rep.error('internal', {'exception': type(e).__name__, 'detail': str(e)}, step=current)
-    ctx.state['last_run'] = result
-    # A run that stopped before its first save (the check step of a first install) leaves no folder behind
-    if result == 'ok' or (ctx.dest / statefile.NAME).is_file():
+    if result == 'ok':
+        ctx.state['last_run'] = 'ok'
         try:
             ctx.save()
+            return result
         except OSError as e:
-            if result == 'ok':
-                rep.error('internal', {'exception': type(e).__name__, 'detail': str(e)})
-                result = 'failed'
-            else:
-                rep.log(f'last_run not recorded: {e}')
+            rep.error('internal', {'exception': type(e).__name__, 'detail': str(e)})
+            return 'failed'
+    # The file as the last finished step saved it, not this run's state in memory (a step may have changed it before it
+    # stopped). Only a run that saved at all ("running" on disk) marks it: one stopped by the check step (a wrong file
+    # picked, too little space) changed nothing, so the install keeps how its last run ended.
+    try:
+        saved = statefile.load(ctx.dest)
+        if saved and saved.get('last_run') == 'running':
+            saved['last_run'] = result
+            statefile.save(ctx.dest, saved)
+    except (OSError, statefile.StateError) as e:
+        rep.log(f'last_run not recorded: {e}')
     return result

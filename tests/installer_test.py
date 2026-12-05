@@ -145,10 +145,36 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual(r.state['last_run'], 'ok')
         r = self.bed.run(inputs={'extract': 'v2'}, fail={'prepare': 'cancel'})
         self.assertEqual((r.state['last_run'], r.state['complete']), ('cancelled', True))
+        r = self.bed.run(fail={'check': 'error'})   # stopped before it saved: the folder keeps how the last run ended
+        self.assertEqual(r.state['last_run'], 'cancelled')
+        self.bed.run()
+        r = self.bed.run(fail={'check': 'error'})
+        self.assertEqual(r.state['last_run'], 'ok')
         data = state.load(self.bed.dest)   # a run killed outright stops after a save made while it ran
         data['last_run'] = 'running'
         state.save(self.bed.dest, data)
         self.assertEqual(self.bed.run().state['last_run'], 'ok')
+
+    def test_a_failed_run_keeps_the_state_its_last_finished_step_saved(self):
+        self.bed.run()
+
+        class Meddle(Fake):
+            def run(self, ctx):
+                ctx.state['inputs']['base'] = {'name': 'half-read'}
+                raise runner.InstallError('fake.failed', step=self.id)
+
+        steps_ = fake_steps()
+        steps_[1] = Meddle('extract')
+        bed = self.bed
+        layout = Layout(root=Path('.'), dev=True, release='1.0', python=Path('python'), tools=Path('tools'),
+                        recomp=Path('recomp'), llvm=Path('llvm'), deps=Path('deps'), runtime=Path('rt'),
+                        runtime_lib=Path('lib'), ninja=Path('ninja'), hactool=Path('hactool'), xlate=Path('xlate'))
+        options = SimpleNamespace(inputs={'extract': 'v2'}, fail={}, verify_ok={}, ran=[], verified=[], forced=[])
+        ctx = runner.Context(layout, bed.dest, bed.temp, Reporter(out=io.StringIO()), options,
+                             state=state.load(bed.dest))
+        self.assertEqual(runner.run_steps(steps_, ctx), 'failed')
+        saved = state.load(bed.dest)
+        self.assertEqual((saved['last_run'], saved['inputs']), ('failed', {}))
 
     def test_error_and_warning_events_carry_the_english_text(self):
         r = self.bed.run(fail={'compile': 'error'})

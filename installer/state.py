@@ -14,7 +14,8 @@ ends well, true from then on, also while a later update or rebuild runs or after
 once; a run that failed after it replaced files can leave it broken until the setup runs again). "release" is the
 release of the last run that finished. A file written before the entry
 existed has none. "last_run" is how the latest run on the folder ended: running (from its first save until it ends,
-and for good when the process was killed), ok, failed or cancelled; a file from before the entry has none. Programs
+and for good when the process was killed), ok, failed or cancelled (after the check step passed: a run the check
+stops leaves the entry as it was); a file from before the entry has none. Programs
 that start the game for the player read the three (docs/installer.md, "Starting the game from another program").
 """
 import json
