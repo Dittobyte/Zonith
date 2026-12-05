@@ -68,14 +68,16 @@ typedef struct {
 
 // A record the scan of a chunked replay planned before an op: a contact shadow march (vk_contact.c: vk_contact_plan
 // decides it in replay order, vk_contact_exec records it), or DLSS's copy of the lit scene or its evaluation
-// (vk_dlaa.c: vk_dlaa_plan, vk_dlaa_exec). The chunk that holds the op records it.
-enum { VK_JOB_CONTACT, VK_JOB_DLSS_MASK, VK_JOB_DLSS };
+// (vk_dlaa.c: vk_dlaa_plan, vk_dlaa_exec), or frame generation's copy of the picture before the HUD (vk_dlaa.c:
+// vk_dlaa_hud_plan, vk_dlaa_exec). The chunk that holds the op records it.
+enum { VK_JOB_CONTACT, VK_JOB_DLSS_MASK, VK_JOB_DLSS, VK_JOB_FG_HUD };
 typedef struct VkExecJob {
     const void *op;                      // vk_exec.c: the op it precedes in a scanned submission
     int kind;                            // VK_JOB_*
     int chunk;                           // vk_exec.c: the chunk that holds the op
     VkExecTarget scene, depth;           // contact: the scene colour and the linear depth; DLSS: the light target to copy
-                                         // (mask) or the scaling pass's target (evaluation; no tex: in place)
+                                         // (mask) or the scaling pass's target (evaluation; no tex: in place);
+                                         // frame generation: the picture to copy
     VkExecTarget sun;                    // contact: the half-resolution lighting target whose alpha is sun visibility
                                          // (no img: none in this frame)
     VkExecTarget encl;                   // contact: the game's enclosure cube (vk_contact.c is_enclosure; no img: none)
@@ -135,10 +137,15 @@ typedef struct VkExec {
     // begin, color_fmt, depth_fmt and samples; vk_exec_draw.c owns every other field (shaders, prim, y_flip, state
     // objects, vertex input). Every write that changes it bumps pipe_gen.
     VkPipeState pipe;
+    // TOTK_DRAWCUT: the shader answers pipe gives (vk_pipeline_answers), vertex attribute types valid with bit 0 of
+    // ans_ok, fragment output types with bit 1. A write that changes pipe.vattr or pipe.color_fmt clears its bit.
+    uint8_t ans_ok, ans_attr[16], ans_frag[8];
 
     // ---- vk_exec_draw.c slots (draws, binds, dispatch): left empty by vk_exec.c
     const prog_t *prog;                  // OP_BIND_PROGRAM
     int32_t prog_stages;
+    uint64_t prog_serial;                // the program's serial and stages at the bind (p_bind_program)
+    p_prog_stage prog_st[3];
     NVNbufferRange vbuf[16];             // OP_BIND_VBUF
     p_bind_buf ubo[6][18], ssbo[6][16];  // OP_BIND_UBO / OP_BIND_SSBO per stage and index
     uint64_t tex[6][128], samp[6][128], img[6][32];   // OP_BIND_TEX / OP_BIND_SAMP / OP_BIND_IMG handles per stage
@@ -197,7 +204,7 @@ typedef struct VkExec {
     int chunked;                         // records a chunk: what depends on earlier chunks comes from the scan
     const VkExecUpd *upd;                // the submission's inline uniform updates
     const uint8_t *cond;                 // its RENDER_COND results (1 renders)
-    const VkExecJob *jobs;               // its planned records (contact shadows, DLSS)
+    const VkExecJob *jobs;               // its planned records (contact shadows, DLSS, frame generation)
     uint32_t njobs;
     uint32_t upd_n, cond_i, job_i;       // updates, results and records before the op being recorded
     uint64_t chunk_serial;               // chunks this context has recorded (the cube twins' copies)
@@ -248,6 +255,10 @@ void vk_exec_inline_end(int reopen);
 // vk_exec_draw.c: forget what the command buffer being recorded has bound (pipeline, sets, dynamic state, vertex
 // buffers): the replay continues in a new one (vk_sync_split).
 void vk_exec_draw_new_cb(VkExec *ex);
+// TOTK_DRAWCUT (0, 1 default, ab): per-draw work the replay can do without; vk_exec_drawcut_begin reads the switch at
+// the start of each submission (vk_exec_record) into vk_drawcut, which the other threads only read.
+extern int vk_drawcut;
+void vk_exec_drawcut_begin(void);
 // Everything a context's next draw reads may differ from its last prepared draw's (VkExec.dirt, pipe_gen, fbl_serial):
 // its bound state was replaced or its command buffer state lost.
 static inline void vk_exec_dirty_all(VkExec *ex) {

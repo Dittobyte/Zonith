@@ -511,7 +511,9 @@ class Check(Step):
         replaced = layouts.replaced_folder(layout, dest) if ctx.mode == 'install' else None
         if replaced is not None:
             raise InstallError('check.dest_replaced', path=str(dest), folder=str(replaced))
-        own = (ctx.temp, *ctx.temp.parents)   # a temp folder inside the install folder (installer/cli.py) is ours
+        # A temp folder inside the install folder (installer/cli.py) is ours. A totk.ini alone is the player's settings
+        # (RecompLauncher writes its settings there before the first setup run): Cleanup's ini.write keeps its lines.
+        own = (ctx.temp, *ctx.temp.parents, dest / 'totk.ini')
         if ctx.mode == 'install' and dest.is_dir() and any(p not in own for p in dest.iterdir()):
             raise InstallError('check.dest_not_empty', path=str(dest))
         lang = requested_lang(ctx)
@@ -1638,11 +1640,13 @@ class Prepare(Step):
 def bind_lines(dest):
     """The bind_ lines of the install's totk.ini (the Controls tab writes them), '' without the file."""
     try:
-        text = (dest / 'totk.ini').read_text(encoding='utf-8', errors='replace')
+        text = (dest / 'totk.ini').read_text(encoding='utf-8-sig', errors='replace')
     except OSError:
         return ''
-    return '\n'.join(s for s in (line.split('#')[0].split(';')[0].strip() for line in text.splitlines())
-                     if s.lower().startswith('bind_'))
+    # cfg.c accepts the TOTK_ prefix and quoted values. Keep the complete binding lines in the fingerprint and pass
+    # the ini to the generator even when its only binding uses that prefix.
+    return '\n'.join(line.strip() for line in text.splitlines()
+                     if re.match(r'^\s*(?:totk_)?bind_\w+\s*=', line, re.IGNORECASE))
 
 
 def pc_binds(dest):
