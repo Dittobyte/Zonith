@@ -51,6 +51,7 @@ typedef struct {
 
 static Cheat *g_cheats;
 static int g_n, g_cap, g_vm;   // g_vm: some cheat needs cheats_frame
+static int g_held;             // code and master sets on but held off through boot (cheats_init, cheats_frame)
 static char g_file[64];        // "<build id>.txt"
 static char g_dir[PLAT_PATH_MAX];   // the folder of totk.exe, with a trailing separator
 static int g_files;            // mods whose file was read
@@ -597,6 +598,13 @@ static void rebuild_if_needed(const char *dir) {
 void cheats_init(void) {
     const RtLoaded *m = ldr_count() ? ldr_module(0) : NULL;
     char dir[PLAT_PATH_MAX], bid[17], path[2400];   // path: a mod's cheats folder (ModInfo.cheats) + the file
+    // Every cheat set starts off, also one of a mod switched off or a cheat no longer in its file: rt_patches_init
+    // switched them on from totk.ini. dmnt writes a cheat's code into a running game, so on the Switch it never meets
+    // the modules' static initializers; here a set that is on runs from the first guest instruction. A 1.4.3 code
+    // cheat with a site in an init_array function of main stored through x19, which in that call is _init's
+    // init_array end pointer, into the RELRO the SDK had just sealed, and every start crashed (#23).
+    for (int s = 0; rt_patch_name(s); s++)
+        if (!strncmp(rt_patch_name(s), "cheat_", 6) && rt_patch_enabled(s)) rt_patch_switch(s, 0);
     if (!m || !exe_dir(dir, sizeof dir) || !build_id(bid)) return;
     snprintf(g_dir, sizeof g_dir, "%s", dir);
     g_main = m->base;
@@ -665,7 +673,8 @@ void cheats_init(void) {
         c->info.note = c->note;
         const char *v = cfg_get(c->info.key);
         c->on = kind == CHEAT_MASTER || (v && *v && strcmp(v, "0") != 0);
-        if (kind == CHEAT_KEY && c->set >= 0) rt_patch_switch(c->set, 0);   // on while the buttons are held
+        // held off since the top of cheats_init; cheats_frame switches it on (a key set only while its buttons are held)
+        g_held += (kind == CHEAT_CODE || kind == CHEAT_MASTER) && c->set >= 0 && c->on;
         if (kind == CHEAT_KEY || kind == CHEAT_DATA || (kind == CHEAT_MASTER && c->set < 0)) g_vm = 1;
         counts[kind]++;
     }
@@ -679,6 +688,7 @@ void cheats_init(void) {
            g_file, g_files, g_n, on, counts[CHEAT_CODE], counts[CHEAT_KEY], counts[CHEAT_DATA], counts[CHEAT_MASTER],
            counts[CHEAT_RESTORE], counts[CHEAT_HEADING], counts[CHEAT_REBUILD], counts[CHEAT_UNSUPPORTED],
            seen_dups ? " (repeated names numbered)" : "");
+    if (g_held) rt_log("cheats: %d code cheats on wait for the game's first frames (the patches line lists them on)", g_held);
 }
 
 int cheats_rebuild_pending(void) {
@@ -714,8 +724,26 @@ void cheats_set(int i, int on) {
     rt_log("cheats: %s/%s %s", c->info.mod, c->info.name, on ? "on" : "off");
 }
 
+// The code and master sets cheats_init held off, switched on at the first frame cheats_frame acts on: the modules'
+// static initializers are long done. One the menu switched in the meantime keeps the menu's choice.
+static void release_held(void) {
+    int n = 0;
+    for (int i = 0; i < g_n; i++) {
+        Cheat *c = &g_cheats[i];
+        if ((c->info.kind == CHEAT_CODE || c->info.kind == CHEAT_MASTER) && c->set >= 0 && c->on &&
+            !rt_patch_enabled(c->set)) {
+            rt_patch_switch(c->set, 1);
+            n++;
+        }
+    }
+    rt_log("cheats: %d code cheats switched on now that the game runs (%d were on at start)", n, g_held);
+    g_held = 0;
+}
+
 void cheats_frame(uint64_t frame) {
-    if (!g_vm || frame < 60) return;   // the game polls its input (and starts SDL) before this
+    if (frame < 60) return;   // the game polls its input (and starts SDL) before this
+    if (g_held) release_held();
+    if (!g_vm) return;
     uint64_t keys = 0;
     int32_t lx, ly, rx, ry;
     input_poll(&keys, &lx, &ly, &rx, &ry);   // 0 while the menu is open
