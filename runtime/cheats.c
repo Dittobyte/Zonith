@@ -598,6 +598,13 @@ static void rebuild_if_needed(const char *dir) {
 void cheats_init(void) {
     const RtLoaded *m = ldr_count() ? ldr_module(0) : NULL;
     char dir[PLAT_PATH_MAX], bid[17], path[2400];   // path: a mod's cheats folder (ModInfo.cheats) + the file
+    // Every cheat set starts off, also one of a mod switched off or a cheat no longer in its file: rt_patches_init
+    // switched them on from totk.ini. dmnt writes a cheat's code into a running game, so on the Switch it never meets
+    // the modules' static initializers; here a set that is on runs from the first guest instruction. A 1.4.3 code
+    // cheat with a site in an init_array function of main stored through x19, which in that call is _init's
+    // init_array end pointer, into the RELRO the SDK had just sealed, and every start crashed (#23).
+    for (int s = 0; rt_patch_name(s); s++)
+        if (!strncmp(rt_patch_name(s), "cheat_", 6) && rt_patch_enabled(s)) rt_patch_switch(s, 0);
     if (!m || !exe_dir(dir, sizeof dir) || !build_id(bid)) return;
     snprintf(g_dir, sizeof g_dir, "%s", dir);
     g_main = m->base;
@@ -666,15 +673,8 @@ void cheats_init(void) {
         c->info.note = c->note;
         const char *v = cfg_get(c->info.key);
         c->on = kind == CHEAT_MASTER || (v && *v && strcmp(v, "0") != 0);
-        // Every cheat set starts off; cheats_frame switches them on once the game runs (a key set only while its
-        // buttons are held). dmnt applies a cheat's code writes to a running game, so on the Switch they never meet
-        // the modules' static initializers. Here a set on from totk.ini runs from the first guest instruction: a
-        // 1.4.3 code cheat with a site in an init_array function of main stored through x19, which in that call is
-        // _init's init_array end pointer, into the RELRO the SDK had just sealed, and every start crashed (#23).
-        if ((kind == CHEAT_CODE || kind == CHEAT_KEY || kind == CHEAT_MASTER) && c->set >= 0) {
-            rt_patch_switch(c->set, 0);
-            g_held += kind != CHEAT_KEY && c->on;
-        }
+        // held off since the top of cheats_init; cheats_frame switches it on (a key set only while its buttons are held)
+        g_held += (kind == CHEAT_CODE || kind == CHEAT_MASTER) && c->set >= 0 && c->on;
         if (kind == CHEAT_KEY || kind == CHEAT_DATA || (kind == CHEAT_MASTER && c->set < 0)) g_vm = 1;
         counts[kind]++;
     }
@@ -688,6 +688,7 @@ void cheats_init(void) {
            g_file, g_files, g_n, on, counts[CHEAT_CODE], counts[CHEAT_KEY], counts[CHEAT_DATA], counts[CHEAT_MASTER],
            counts[CHEAT_RESTORE], counts[CHEAT_HEADING], counts[CHEAT_REBUILD], counts[CHEAT_UNSUPPORTED],
            seen_dups ? " (repeated names numbered)" : "");
+    if (g_held) rt_log("cheats: %d code cheats on wait for the game's first frames (the patches line lists them on)", g_held);
 }
 
 int cheats_rebuild_pending(void) {
