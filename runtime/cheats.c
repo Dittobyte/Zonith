@@ -51,6 +51,7 @@ typedef struct {
 
 static Cheat *g_cheats;
 static int g_n, g_cap, g_vm;   // g_vm: some cheat needs cheats_frame
+static int g_held;             // code and master sets on but held off through boot (cheats_init, cheats_frame)
 static char g_file[64];        // "<build id>.txt"
 static char g_dir[PLAT_PATH_MAX];   // the folder of totk.exe, with a trailing separator
 static int g_files;            // mods whose file was read
@@ -665,7 +666,15 @@ void cheats_init(void) {
         c->info.note = c->note;
         const char *v = cfg_get(c->info.key);
         c->on = kind == CHEAT_MASTER || (v && *v && strcmp(v, "0") != 0);
-        if (kind == CHEAT_KEY && c->set >= 0) rt_patch_switch(c->set, 0);   // on while the buttons are held
+        // Every cheat set starts off; cheats_frame switches them on once the game runs (a key set only while its
+        // buttons are held). dmnt applies a cheat's code writes to a running game, so on the Switch they never meet
+        // the modules' static initializers. Here a set on from totk.ini runs from the first guest instruction: a
+        // 1.4.3 code cheat with a site in an init_array function of main stored through x19, which in that call is
+        // _init's init_array end pointer, into the RELRO the SDK had just sealed, and every start crashed (#23).
+        if ((kind == CHEAT_CODE || kind == CHEAT_KEY || kind == CHEAT_MASTER) && c->set >= 0) {
+            rt_patch_switch(c->set, 0);
+            g_held += kind != CHEAT_KEY && c->on;
+        }
         if (kind == CHEAT_KEY || kind == CHEAT_DATA || (kind == CHEAT_MASTER && c->set < 0)) g_vm = 1;
         counts[kind]++;
     }
@@ -714,8 +723,26 @@ void cheats_set(int i, int on) {
     rt_log("cheats: %s/%s %s", c->info.mod, c->info.name, on ? "on" : "off");
 }
 
+// The code and master sets cheats_init held off, switched on at the first frame cheats_frame acts on: the modules'
+// static initializers are long done. One the menu switched in the meantime keeps the menu's choice.
+static void release_held(void) {
+    int n = 0;
+    for (int i = 0; i < g_n; i++) {
+        Cheat *c = &g_cheats[i];
+        if ((c->info.kind == CHEAT_CODE || c->info.kind == CHEAT_MASTER) && c->set >= 0 && c->on &&
+            !rt_patch_enabled(c->set)) {
+            rt_patch_switch(c->set, 1);
+            n++;
+        }
+    }
+    rt_log("cheats: %d code cheats switched on now that the game runs (%d were on at start)", n, g_held);
+    g_held = 0;
+}
+
 void cheats_frame(uint64_t frame) {
-    if (!g_vm || frame < 60) return;   // the game polls its input (and starts SDL) before this
+    if (frame < 60) return;   // the game polls its input (and starts SDL) before this
+    if (g_held) release_held();
+    if (!g_vm) return;
     uint64_t keys = 0;
     int32_t lx, ly, rx, ry;
     input_poll(&keys, &lx, &ly, &rx, &ry);   // 0 while the menu is open
