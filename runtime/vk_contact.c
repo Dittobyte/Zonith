@@ -23,8 +23,8 @@
 // size, the first RGBA8) whose first target's alpha is the sun's visibility: 1 in the sun, 0 in the shadow maps'
 // shadow and everywhere underground (found by comparing frame dumps of a sunny path and a cave). The march's darkening
 // is scaled by it, so a contact shadow takes away direct sunlight and leaves the ambient light and textures alone;
-// darkening the whole colour turned caves flat, where nearly every ray toward the sun meets the rock overhead. Without
-// that pass in the frame every pixel is darkened as before. TOTK_CONTACT_DEBUG=2 shows the visibility in grey.
+// darkening the whole colour turned caves flat, where nearly every ray toward the sun meets the rock overhead. A frame
+// without that pass gets no contact shadows (vk_contact_exec). TOTK_CONTACT_DEBUG=2 shows the visibility in grey.
 //
 // Some caves get a sun visibility of 1 all the same (the Rauru Settlement Ruins well: every wall took contact shadows).
 // Each frame, before the G-buffer, the game renders one face of a cube around the camera into a 64x64 depth and reduces
@@ -54,6 +54,9 @@ static struct {
     VkExecTarget sun;                  // this frame's half-resolution lighting target (is_lighting); no img: none seen
     VkExecTarget encl;                 // the enclosure cube (is_enclosure), last seen at frame encl_frame; no img: none
     uint64_t encl_frame;
+    uint64_t sun_frame;                // gfx_counters.frames when sun was taken: it serves that frame only
+    int sun_missing;                   // the last march had no sun visibility
+    unsigned sun_frames, sun_lines;    // marches since the visibility was last found or lost; log lines written
     int pending;                       // the composite into scene ran; the march waits for the next pass
     uint64_t c4;
 } C;
@@ -162,6 +165,12 @@ static int is_composite(const VkExec *ex) {
            ex->depth.format == VK_FORMAT_D16_UNORM && ex->pass_w == C.scene.width && ex->pass_h == C.scene.height;
 }
 
+// The frames presented so far. The replay and the plan run in the order of the game's submissions and presents (the
+// replay thread handles a present after the submissions queued before it), so the value names the frame being replayed.
+static uint64_t frame_now(void) {
+    return __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED);
+}
+
 int vk_contact_plan(const VkExec *ex, int pass, VkExecJob *j) {
     if (!vk_contact_strength()) return 0;
     if (pass) {
@@ -172,7 +181,15 @@ int vk_contact_plan(const VkExec *ex, int pass, VkExecJob *j) {
         if (b->addr && b->size == 0x940) C.c4 = b->addr;
         if (is_gbuffer(ex, &scene, &depth)) {
             C.pending = 0;
-            C.scene = *scene, C.depth = *depth, C.sun = (VkExecTarget){0};
+            // A later G-buffer pass into the same scene colour and depth continues this frame's scene after its
+            // lighting pass (the cooking scene draws one): keep the sun visibility, or the frame's march finds none.
+            // The march takes it (below), so the next frame's first G-buffer pass starts without one. A frame whose
+            // march did not run leaves it behind: the frame stamp drops it, because its texture record and pin may be
+            // freed once the submissions of that frame are done (vk_texture.c destroy_tex, nvn_pins_sweep).
+            int same = C.sun.img && C.sun_frame == frame_now() && C.scene.image == scene->image &&
+                       C.depth.image == depth->image;
+            C.scene = *scene, C.depth = *depth;
+            if (!same) C.sun = (VkExecTarget){0};
             return 0;
         }
         if (is_enclosure(ex)) {
@@ -181,7 +198,7 @@ int vk_contact_plan(const VkExec *ex, int pass, VkExecJob *j) {
             return 0;
         }
         if (is_lighting(ex)) {
-            C.sun = ex->color[0];
+            C.sun = ex->color[0], C.sun_frame = frame_now();
             return 0;
         }
         if (is_composite(ex)) {
@@ -191,13 +208,16 @@ int vk_contact_plan(const VkExec *ex, int pass, VkExecJob *j) {
     }
     if (!C.pending) return 0;
     C.pending = 0;
+    // This frame's lighting target, or none: one from an earlier frame may be freed already
+    VkExecTarget sun = C.sun_frame == frame_now() ? C.sun : (VkExecTarget){0};
+    C.sun = (VkExecTarget){0};
     const float *u = (const float *)(uintptr_t)C.c4;
     float lx = -u[44 * 4 + 0], ly = -u[44 * 4 + 1], lz = -u[44 * 4 + 2], ll = sqrtf(lx * lx + ly * ly + lz * lz);
     float px = u[7 * 4 + 0], py = u[8 * 4 + 1], zfar = u[14 * 4 + 1];
     if (!(ll > 1e-6f) || !(px > 0) || !(py > 0) || !(zfar > 1)) return 0;
     float w = (float)C.scene.width, h = (float)C.scene.height;
     uint64_t fr = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED);
-    *j = (VkExecJob){.scene = C.scene, .depth = C.depth, .sun = C.sun,
+    *j = (VkExecJob){.scene = C.scene, .depth = C.depth, .sun = sun,
                      // The game renders one face per frame but skips some frames (about one in nine in the
                      // Rauru well): a cube from up to 30 frames back serves, or the march flickered on and off.
                      .encl = fr - C.encl_frame <= 30 ? C.encl : (VkExecTarget){0},
@@ -222,6 +242,22 @@ void vk_contact_exec(VkExec *ex, const VkExecJob *j) {
     VkImageView up = j->encl.img ? vk_exec_target_view(j->encl.img, VK_FORMAT_R16_SFLOAT, VK_IMAGE_VIEW_TYPE_2D,
                                                        VK_IMAGE_ASPECT_COLOR_BIT, 0, 2, 1, 0)   // layer 2: +Y, up
                                  : VK_NULL_HANDLE;
+    // No sun visibility this frame: no contact shadows. Darkening every pixel instead made rooms and caves dark, where
+    // every march toward the sun meets the roof or rock, and the march's streaks drew thin dark lines on the walls. The
+    // log says when the visibility goes missing and when it comes back.
+    if ((sun != VK_NULL_HANDLE) == C.sun_missing) {
+        if (C.sun_lines < 200) {
+            C.sun_lines++;
+            if (sun)
+                rt_log("vk: contact shadows: sun visibility back after %u frames", C.sun_frames);
+            else
+                rt_log("vk: contact shadows: no sun visibility after %u frames, contact shadows off until it returns",
+                       C.sun_frames);
+        }
+        C.sun_missing = !sun, C.sun_frames = 0;
+    }
+    C.sun_frames++;
+    if (!sun) return;
     // A full barrier that also takes the images in the feedback layout back to GENERAL (vk_exec.c barrier_to): the
     // G-buffer's linear depth and scene colour are such images once a draw sampled them in their own pass, and the march
     // binds them in GENERAL. A memory barrier alone left them in ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT.
@@ -230,20 +266,19 @@ void vk_contact_exec(VkExec *ex, const VkExecJob *j) {
     float pcv[16];
     memcpy(pcv, j->pc, sizeof pcv);
     pcv[12] = (float)C.debug;
-    pcv[13] = sun ? 1.0f : 0.0f;
+    pcv[13] = 1.0f;   // a sun visibility view (the shader scales the darkening by it)
     pcv[14] = up ? 1.0f : 0.0f;
     if (!C.logged) {
         C.logged = 1;
-        rt_log("vk: contact shadows on a %ux%u scene, sun toward %.3f %.3f %.3f (view space), far %g; %s", j->scene.width,
-               j->scene.height, pcv[4], pcv[5], pcv[6], pcv[2],
-               sun ? "sunlit pixels only" : "no sun visibility found: every pixel");
+        rt_log("vk: contact shadows on a %ux%u scene, sun toward %.3f %.3f %.3f (view space), far %g; "
+               "sunlit pixels only", j->scene.width, j->scene.height, pcv[4], pcv[5], pcv[6], pcv[2]);
+    }
     if (up && !C.logged_up) {
         C.logged_up = 1;
         rt_log("vk: contact shadows: the game's enclosure cube found; none under rock overhead");
     }
-    }
     VkDescriptorImageInfo ii = {C.sampler, in, VK_IMAGE_LAYOUT_GENERAL}, oi = {VK_NULL_HANDLE, out, VK_IMAGE_LAYOUT_GENERAL},
-                          si = {C.sampler, sun ? sun : in, VK_IMAGE_LAYOUT_GENERAL},   // not read without a sun view
+                          si = {C.sampler, sun, VK_IMAGE_LAYOUT_GENERAL},
                           ui = {C.sampler, up ? up : in, VK_IMAGE_LAYOUT_GENERAL};     // not read without an up view
     VkWriteDescriptorSet w[4] = {
         {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 0, .descriptorCount = 1,

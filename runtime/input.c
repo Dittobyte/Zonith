@@ -1162,21 +1162,27 @@ static void poll_merged(uint64_t *buttons, int32_t *lx, int32_t *ly, int32_t *rx
             // (the click that refocused the window) is ignored until it is released. While a game menu has the pointer
             // (menu_cursor.c) and it is over the window, the left and right buttons are that menu's A and B, and the
             // middle and side buttons keep their bindings: bound to L and R they turn the menu's tabs.
-            static int was_captured;
+            // Focus can leave and return between polls, so the backend reports each capture rather than its state alone.
+            static unsigned capture_seen;
             static uint8_t mouse_ignore[KEY_COUNT];
             int cap = ikb_captured();
+            unsigned capture = ikb_capture_generation();
             float pointer_x, pointer_y;
             int menu_pointer = !cap && menu_cursor_pointer() && ikb_pointer(&pointer_x, &pointer_y);
             for (int k = 1; k < KEY_COUNT; k++) {
                 down[k] = ikb_down(k);
                 kbm_used |= down[k];
                 if (k < KEY_MOUSE_L || k > KEY_MOUSE_X2) continue;
-                if (cap && !was_captured) mouse_ignore[k] = down[k];
+                if (cap && capture != capture_seen) mouse_ignore[k] = down[k];
                 if (!down[k]) mouse_ignore[k] = 0;
                 int counts = cap || (menu_pointer && k != KEY_MOUSE_L && k != KEY_MOUSE_R);
                 if (!counts || mouse_ignore[k]) down[k] = 0;
             }
-            was_captured = cap;
+            // A complete focus transition can also race the button reads above. Do not use that mixed snapshot
+            // or consume its generation: the next stable captured poll will suppress any activation buttons.
+            if (cap != ikb_captured() || capture != ikb_capture_generation()) {
+                for (int k = KEY_MOUSE_L; k <= KEY_MOUSE_X2; k++) down[k] = 0;
+            } else if (cap) capture_seen = capture;
             // On the Purah Pad's map (menu_cursor.c finds it, TOTK_MAP_CLICK) the left mouse button presses A at the
             // map's cursor, which the mouse moves there, instead of its binding (Y by default). A press is one or the
             // other from the moment it goes down until it is released, so a button held as the map opens or closes
@@ -1586,12 +1592,13 @@ static SDL_Gamepad *motion_source(void) {
             for (int r = 0; r < 8; r++) seen |= rejected[r] == ids[i];
             if (ids[i] == skip || seen || !steam_hidden_id(ids[i])) continue;
             SDL_Gamepad *g = SDL_OpenGamepad(ids[i]);
-            if (g && has_motion(g)) {
+            if (!g) continue;   // an open failure says nothing about sensors; retry at the next bounded scan
+            if (has_motion(g)) {
                 motion_extra = g;
                 rt_log("input: motion from \"%s\" (%04x:%04x), the controller behind Steam Input's virtual gamepad",
                        SDL_GetGamepadName(g), SDL_GetGamepadVendor(g), SDL_GetGamepadProduct(g));
             } else {
-                if (g) SDL_CloseGamepad(g);
+                SDL_CloseGamepad(g);
                 memmove(rejected + 1, rejected, sizeof rejected - sizeof rejected[0]);
                 rejected[0] = ids[i];
             }

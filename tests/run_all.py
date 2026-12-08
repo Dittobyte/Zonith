@@ -50,6 +50,7 @@ def interp(venv):
 TESTS = {
     # ---- no game files, no build ----
     'flags_check':              ('.venv', 'cc', [], 'compiles the CPU flag helpers with clang'),
+    'fpform_check':             ('.venv', 'cc', [], 'compiles the FP helpers in both forms with clang'),
     'excl_mt':                  ('.venv', 'cc', [], 'compiles the threaded exclusive-monitor harness with clang'),
     'check_isa_test':           ('.venv', None, [], ''),
     'build_command_test':       ('.venv', 'ninja', [], 'checks command arguments through Ninja'),
@@ -80,6 +81,7 @@ TESTS = {
     'ipc_probe_check':          ('.venv', 'cc', ['--cc', '<cc>'], 'compiles the IPC probe helpers with forced kernel failures'),
     'sync_ahead_check':         ('.venv', 'cc', ['--cc', '<cc>'], 'compiles the production sync-ahead wait selection'),
     'loadwin_pace':             ('.venv', 'cc', ['--cc', '<cc>'], 'compiles the loading window into a harness'),
+    'save_symlink_test':        ('.venv', 'cc', ['--cc', '<cc>'], 'compiles plat_fs and save-tx helpers with clang'),
     'pgo_test':                 ('.venv', None, [], ''),
     'patches_v110_check':       ('.venv', 'cc', [], 'compiles synthetic patch contracts for comparison with Unicorn'),
     'patches_v110_highfps_check': ('.venv', 'cc', [], 'compiles synthetic high-fps contracts for comparison with Unicorn'),

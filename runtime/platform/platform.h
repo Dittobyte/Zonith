@@ -36,6 +36,11 @@ void plat_thread_detach(PlatThread *t);   // frees t; the thread runs on
 uint64_t plat_thread_affinity(PlatThread *t, uint64_t mask);
 uint32_t plat_cpu_count(void);            // logical processors of the machine (system info)
 uint32_t plat_cpu_usable(void);           // the ones this process may run on (its affinity mask): size thread pools by it
+// Cycles the thread with id tid has run (exact, no tick sampling; its unit is the OS's, so compare it only inside one run
+// and convert with a calibration). Keeps an OS handle per tid for the next call: one caller thread only. 0 unknown.
+// plat_thread_cycles_forget closes that handle when the thread is gone. Linux: the CPU time in ns.
+uint64_t plat_thread_cycles(uint32_t tid);
+void plat_thread_cycles_forget(uint32_t tid);
 uint64_t plat_thread_cpu_ns(uint32_t tid);  // CPU time of the thread with id tid (plat_thread_id) so far; 0 unknown
 // The logical processors the process may use (bit n = processor n, the first 64), into *all, and the lowest of each
 // physical core among them into *first; returns the number of physical cores, 0 when unknown.
@@ -355,10 +360,11 @@ const void *plat_file_map(PlatFile *f);                   // a read-only view of
 
 // ---- the host file system under the game's save data (fs_host.c). Calls that can fail return PLAT_FS_OK (0) or the
 // reason; other processes may open the same files meanwhile.
-enum { PLAT_FS_OK, PLAT_FS_NOT_FOUND, PLAT_FS_EXISTS, PLAT_FS_NOT_EMPTY, PLAT_FS_BUSY, PLAT_FS_ERROR };
+enum { PLAT_FS_OK, PLAT_FS_NOT_FOUND, PLAT_FS_EXISTS, PLAT_FS_NOT_EMPTY, PLAT_FS_BUSY, PLAT_FS_XDEV, PLAT_FS_ERROR };
 enum { PLAT_FS_MISSING = -1, PLAT_FS_FILE, PLAT_FS_DIR, PLAT_FS_LINK };   // plat_fs_kind; LINK: a symbolic link or
                                                                          // reparse point, never followed
 int plat_fs_kind(const char *path);
+int plat_fs_is_dir(const char *path);                     // follows links: 1 when path resolves to a directory
 int plat_fs_os_error(void);   // the OS error code (GetLastError, errno) of this thread's last failed plat_fs_* call
 int plat_fs_mkdir(const char *path);                      // PLAT_FS_EXISTS when something is there
 int plat_fs_rmdir(const char *path);                      // an empty directory (a read-only one too), or a link to one

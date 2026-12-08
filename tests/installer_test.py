@@ -9,9 +9,11 @@ import io
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from types import SimpleNamespace
@@ -473,8 +475,23 @@ class ExtractCacheTest(unittest.TestCase):
         steps.migrate_state(self.ctx)
         self.assertEqual(self.record['key'], 'k')
 
-    def set_mtime(self, mtime_ns):
-        os.utime(self.image, ns=(mtime_ns, mtime_ns))
+    def test_key_of_an_install_without_a_recorded_version_is_migrated(self):
+        # installs made before 1.4.3 record no version and are 1.2.1
+        (self.expected_file.parent / 'expected-v1.2.1.json').write_bytes(self.EXPECTED.replace(b'\n', b'\r\n'))
+        del self.ctx.state['version']
+        self.record['key'] = steps.Extract().legacy_key(self.ctx)
+        steps.migrate_state(self.ctx)
+        self.assertEqual(self.record['key'], steps.Extract().key(self.ctx))
+        self.assertNotEqual(self.record['key'], steps.Extract().legacy_key(self.ctx))
+
+    def test_missing_romfs_image_is_unconfirmed_and_fails_the_full_hash(self):
+        self.image.unlink()
+        step = steps.Extract()
+        self.assertTrue(step.unconfirmed(self.ctx, self.record))
+        with self.assertRaises(OSError):
+            step.verify(self.ctx, self.record)
+
+    def set_mtime(self, mtime_ns):        os.utime(self.image, ns=(mtime_ns, mtime_ns))
 
     def test_copied_romfs_with_another_timestamp_is_kept_after_the_full_hash(self):
         moved = self.record['romfs_mtime_ns'] - 3_899_545   # #1625: the copy lost the sub-10 ms part
@@ -1142,6 +1159,63 @@ def fake_release(root, version='1.0+abc'):
     return layouts.release_layout(root)
 
 
+class KitCancellationTest(unittest.TestCase):
+    """Publication cancellation must not strand the installed tools under build-kit.old."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        self.setup, self.dest = root / 'setup', root / 'game'
+        self.setup.mkdir()
+        self.dest.mkdir()
+        (self.setup / 'VERSION').write_text('new release')
+        self.kit = self.dest / layouts.KIT
+        self.kit.mkdir()
+        (self.kit / 'VERSION').write_text('installed release')
+        (self.kit / 'old-only.txt').write_text('installed tools')
+        self.ctx = SimpleNamespace(layout=SimpleNamespace(root=self.setup), dest=self.dest,
+                                   reporter=Reporter(out=io.StringIO()))
+        uses = mock.patch.object(layouts, 'uses_kit', return_value=True)
+        items = mock.patch.object(layouts, 'KIT_ITEMS', ('VERSION',))
+        uses.start()
+        items.start()
+        self.addCleanup(uses.stop)
+        self.addCleanup(items.stop)
+
+    def test_cancel_during_publication_restores_the_installed_kit(self):
+        replace = os.replace
+        new = self.kit.with_name(layouts.KIT + '.new')
+
+        def cancel_new(src, dst):
+            if Path(src) == new:
+                raise KeyboardInterrupt
+            return replace(src, dst)
+
+        with mock.patch.object(steps.os, 'replace', side_effect=cancel_new):
+            with self.assertRaises(KeyboardInterrupt):
+                steps.Kit().run(self.ctx)
+        self.assertEqual((self.kit / 'VERSION').read_text(), 'installed release')
+        self.assertEqual((self.kit / 'old-only.txt').read_text(), 'installed tools')
+        self.assertFalse(self.kit.with_name(layouts.KIT + '.old').exists())
+
+    def test_failed_publication_restores_the_installed_kit(self):
+        replace = os.replace
+        new = self.kit.with_name(layouts.KIT + '.new')
+
+        def reject_new(src, dst):
+            if Path(src) == new:
+                raise PermissionError('new kit is still being scanned')
+            return replace(src, dst)
+
+        with mock.patch.object(steps.os, 'replace', side_effect=reject_new), \
+             mock.patch.object(steps, 'KIT_RETRY_SECONDS', 0):
+            with self.assertRaises(steps.InstallError) as error:
+                steps.Kit().run(self.ctx)
+        self.assertEqual(error.exception.id, 'kit.in_use')
+        self.assertEqual((self.kit / 'old-only.txt').read_text(), 'installed tools')
+
+
 @unittest.skipUnless(steps.os.name == 'nt', 'the build kit is Windows-only')
 class KitTest(unittest.TestCase):
     """The build kit: the setup's release folder copied into the install folder, the later steps and the rebuild
@@ -1155,8 +1229,11 @@ class KitTest(unittest.TestCase):
         self.layout = fake_release(self.setup)
         self.missing = mock.patch.object(Layout, 'missing', lambda self, cpu='v3': [])
         self.missing.start()
+        self.releases = []
 
     def tearDown(self):
+        for release in self.releases:
+            release()
         self.missing.stop()
         self.tmp.cleanup()
 
@@ -1196,6 +1273,59 @@ class KitTest(unittest.TestCase):
         ctx, _ = self.install()
         self.assertEqual(ctx.layout.release, '1.1+def')
         self.assertFalse((self.dest / 'build-kit' / 'tools' / 'old-only').exists())
+
+    def hold_while_copying(self, release_after):
+        """A scanner: every file the kit copy writes stays open without FILE_SHARE_DELETE until release_after seconds
+        have passed (None: for the whole test)."""
+        real, held = shutil.copy2, []
+
+        def copy2(src, dst, **kw):
+            out = real(src, dst, **kw)
+            held.append(open(dst, 'rb'))
+            return out
+
+        def release():
+            while held:
+                held.pop().close()
+
+        self.releases.append(release)
+        if release_after is not None:
+            threading.Timer(release_after, release).start()
+        return mock.patch.object(steps.shutil, 'copy2', copy2)
+
+    def run_kit(self, seconds, release_after):
+        log_path = Path(self.tmp.name) / 'install.log'
+        rep = Reporter(out=io.StringIO(), log_path=log_path)
+        self.releases.append(rep.log_file.close)
+        ctx = SimpleNamespace(layout=self.layout, dest=self.dest, reporter=rep)
+        with self.hold_while_copying(release_after), mock.patch.object(steps, 'KIT_RETRY_SECONDS', seconds, create=True),                 mock.patch.object(steps, 'KIT_RETRY_PAUSE', 0.1, create=True):
+            try:
+                steps.Kit().run(ctx)
+            except steps.InstallError as e:
+                return e, log_path.read_text(encoding='utf-8')
+        return None, log_path.read_text(encoding='utf-8')
+
+    def test_a_scanner_holding_the_new_kit_for_a_few_seconds_only_delays_the_install(self):
+        error, log = self.run_kit(4, 1.0)
+        self.assertIsNone(error)
+        self.assertTrue((self.dest / 'build-kit' / 'VERSION').is_file())
+        self.assertFalse((self.dest / 'build-kit.new').exists())
+        self.assertIn('retrying', log)
+
+    def test_a_scanner_that_never_lets_go_fails_with_the_os_error_and_keeps_the_old_kit(self):
+        self.install()
+        (self.dest / 'build-kit' / 'tools' / 'old-only').write_text('old')
+        self.layout = fake_release(Path(self.tmp.name) / 'TotK-Setup-2', '1.1+def')
+        error, log = self.run_kit(1, None)
+        self.assertEqual(error.id, 'kit.in_use')
+        self.assertEqual((self.dest / 'build-kit' / 'tools' / 'old-only').read_text(), 'old')
+        self.assertIn('WinError', log)
+
+    def test_a_scanner_that_never_lets_go_with_no_old_kit_fails_cleanly(self):
+        error, log = self.run_kit(1, None)
+        self.assertEqual(error.id, 'kit.in_use')
+        self.assertFalse((self.dest / 'build-kit').exists())
+        self.assertIn('WinError', log)
 
     def test_rebuild_command_is_relative_to_the_install_folder(self):
         ctx, _ = self.install()
