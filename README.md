@@ -7,6 +7,10 @@
 </p>
 
 <p align="center">
+  <i>This is a fork of <a href="https://github.com/valentderah/totk-pc-recomp">totk-pc-recomp</a> with some personal changes.</i>
+</p>
+
+<p align="center">
   <img src="https://img.shields.io/badge/version-0.6.1-2fd3b5?labelColor=0b1622" alt="Version 0.6.1">
   <img src="https://img.shields.io/badge/platform-Windows%2010%2F11-0078d6?logo=windows&logoColor=white&labelColor=0b1622" alt="Platform: Windows 10/11">
   <img src="https://img.shields.io/badge/platform-Linux%20AppImage-e95420?logo=linux&logoColor=white&labelColor=0b1622" alt="Platform: Linux AppImage">
