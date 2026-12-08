@@ -65,8 +65,8 @@ static const char *const known[] = {
     "BAR_IMG",
     "BIND_A",
     "BIND_B",
-    "BIND_DIRTY",
     "BIND_DOWN",
+    "BIND_FAST",
     "BIND_INC",
     "BIND_L",
     "BIND_LCLICK",
@@ -132,6 +132,8 @@ static const char *const known[] = {
     "DLSS_PRESET",
     "DLSS_REACTIVE",
     "DRAWCUT",
+    "DRAWPLAN_CHECK",
+    "DRAW_MEMO",
     "DUMP",
     "DUMP_BUF",
     "DUMP_DIR",
@@ -221,13 +223,18 @@ static const char *const known[] = {
     "HEAP_THP",
     "HEROPATH_REALTIME",
     "HIGHFPS_FIX",
+    "HORSE_SPUR_CHIME_FIX",
     "HOST_CHECKPOINT",
     "HUD_WIDTH",
+    "INJECT_US",
+    "INJ_GUEST",
+    "INJ_REPLAY",
     "INPUT",
     "INPUT_RECORD",
     "INPUT_SCRIPT",
     "INTERVAL_HOLD",
     "KSPIN_US",
+    "KWORK",
     "LANG",
     "LIB_PREBUILD",
     "LIB_PREBUILD_KEEP",
@@ -284,10 +291,6 @@ static const char *const known[] = {
     "MV_CHECK",
     "MV_SURVEY",
     "NULL_ATTACH",
-    "NVN_CALL",
-    "NVN_CALL_CLONE",
-    "NVN_GIVE",
-    "NVN_LIST_CHECK",
     "ONE_PER_CORE",
     "OPERATION_MODE",
     "OPTREF_GUARD",
@@ -307,6 +310,7 @@ static const char *const known[] = {
     "PERF_SLOW_MS",
     "PIPELINE_CACHE",
     "PIPE_CACHE_LOCK",
+    "PIPE_KEEP",
     "PIPE_MEMO",
     "PIPE_PREBUILD",
     "PIPE_SAVE_QUIET",
@@ -327,6 +331,7 @@ static const char *const known[] = {
     "PROFILE_FRAMES",
     "PROFILE_MAIN",
     "PROFILE_RENDER",
+    "PROG_TRIM",
     "PROMPTS",
     "PUSH_SKIP",
     "PUSH_STAGE",
@@ -338,6 +343,7 @@ static const char *const known[] = {
     "RDOC_DLL",
     "REALTIME",
     "REC_ASYNC",
+    "REC_COPY",
     "REC_END",
     "REC_SPIN_US",
     "REEXEC",
@@ -392,6 +398,9 @@ static const char *const known[] = {
     "SPEED_PROBE",
     "SPIN",
     "SPIN_HANDOFF_US",
+    "SPLIT_ALT",
+    "SPLIT_ALT_DRAWS",
+    "SPLIT_ALT_US",
     "SPLIT_DRAWS",
     "SPLIT_US",
     "STICK_DEADZONE",
@@ -403,6 +412,7 @@ static const char *const known[] = {
     "TEST_PAD",
     "TEST_PAD_RUMBLE_MS",
     "TEST_PREPARE_SHADERS",
+    "TEXCHK_PUSH",
     "TEX_ALIAS",
     "TEX_BLOCK_MIB",
     "TEX_HEAP_EXTRA_MB",
@@ -418,6 +428,7 @@ static const char *const known[] = {
     "UB_OVERLAY_OUT",
     "UB_REUSE",
     "UPSCALER",
+    "USNAP_FAST",
     "USNAP_HINT",
     "USNAP_PEEK",
     "VB_USED",
@@ -478,6 +489,7 @@ static const struct { const char *key, *section; } sections[] = {
     {"SHUTTER_FIX", "frame rate"},
     {"LIGHTNING_FIX", "frame rate"},
     {"HEROPATH_REALTIME", "frame rate"},
+    {"HORSE_SPUR_CHIME_FIX", "frame rate"},
     {"INTERVAL_HOLD", "frame rate"},
     {"FULLSCREEN", "display"},
     {"WINDOW_SIZE", "display"},
@@ -608,8 +620,6 @@ static const struct { const char *key, *section; } sections[] = {
     {"HOST_CHECKPOINT", "performance"},
     {"REPLAY_ASYNC", "performance"},
     {"REPLAY_WORKERS", "performance"},
-    {"NVN_CALL", "performance"},
-    {"NVN_GIVE", "performance"},
     {"EARLY_READ", "performance"},
     {"USNAP_PEEK", "performance"},
     {"BAR_IMG", "performance"},
@@ -651,8 +661,14 @@ static const struct { const char *key, *section; } sections[] = {
     {"PIPE_MEMO", "performance"},
     {"MEMX", "performance"},
     {"BIND_INC", "performance"},
-    {"BIND_DIRTY", "performance"},
+    {"BIND_FAST", "performance"},
+    {"DRAW_MEMO", "performance"},
+    {"USNAP_FAST", "performance"},
+    {"PIPE_KEEP", "performance"},
+    {"PROG_TRIM", "performance"},
+    {"REC_COPY", "performance"},
     {"TEX_MEMO", "performance"},
+    {"TEXCHK_PUSH", "performance"},
     {"VB_USED", "performance"},
     {"DESC_TEMPLATE", "performance"},
     {"SYNC_AHEAD", "performance"},
@@ -768,6 +784,7 @@ static const CfgMeta metas[] = {
     {"AUDIO_DRAIN_FIX", "1", "0|1", RESTART},
     {"SHUTTER_FIX", "1", "0|1", RESTART},
     {"LIGHTNING_FIX", "1", "0|1", RESTART},
+    {"HORSE_SPUR_CHIME_FIX", "1", "0|1", RESTART},
     {"LANG", "", "ja|en-US|fr|de|it|es|zh-CN|ko|nl|pt|ru|zh-TW|en-GB|fr-CA|es-419|zh-Hans|zh-Hant|pt-BR", RESTART},
     {"OPERATION_MODE", "docked", "docked|handheld", RESTART},
     {"ASSUME_FOCUS", "1", "0|1", LIVE},   // read on every focus change (ov_system.c)
@@ -844,9 +861,6 @@ static const CfgMeta metas[] = {
     {"ASYNC_PREEMPT", "1", "0|1|2", RESTART},
     {"HOST_CHECKPOINT", "1", "0|1", RESTART},
     {"REPLAY_ASYNC", "0", "0|1", RESTART},
-    // nvn_api_cmd.c ran_default: 1 in the Linux build on a Steam Deck or Legion Go S (nvn_call: with the sequential replay), else 0
-    {"NVN_CALL", "", "0|1|ab", RESTART},
-    {"NVN_GIVE", "", "0|1|ab", RESTART},
     {"REPLAY_WORKERS", "", "0..16", RESTART},
     {"REPLAY_CHUNKS", "0", "0..64", RESTART},
     {"REPLAY_CHUNK_DRAWS", "128", "1..100000", RESTART},
@@ -906,9 +920,16 @@ static const CfgMeta metas[] = {
     {"SHADER_MEMO", "1", "0|1", RESTART},
     {"PIPE_MEMO", "1", "0|1", RESTART},
     {"MEMX", "1", "0|1|check", RESTART},
-    {"BIND_INC", "0", "0|1|check|ab", RESTART},
-    {"BIND_DIRTY", "0", "0|1|check|ab", RESTART},
+    // The group switches (GROUPS below): a member read takes its group's row when the group is unset (cfg_get)
+    {"BIND_INC", "1", "0|1|check|ab", RESTART},
+    {"BIND_FAST", "1", "0|1|check|ab", RESTART},
+    {"DRAW_MEMO", "1", "0|1|check|ab", RESTART},
+    {"USNAP_FAST", "1", "0|1|check|ab", RESTART},
+    {"PIPE_KEEP", "1", "0|1|check|ab", RESTART},
+    {"PROG_TRIM", "1", "0|1|check|ab", RESTART},
+    {"REC_COPY", "1", "0|1|check|ab", RESTART},
     {"TEX_MEMO", "1", "0|1", RESTART},
+    {"TEXCHK_PUSH", "1", "0|1|check|ab", RESTART},
     {"VB_USED", "1", "0|1", RESTART},
     {"DESC_TEMPLATE", "1", "0|1", RESTART},
     {"FEEDBACK_R32_COPY", "1", "0|1|2", RESTART},
@@ -1112,7 +1133,49 @@ const char *cfg_device_profile(void) {
     return p == 2 ? "gos" : p ? "deck" : "desktop";
 }
 
+// Performance switches that only make sense together are set as one group switch (docs/settings.md). The runtime
+// keeps reading each member under its own key (cfg_get("TOTK_SHADER_KEY"), rt_knob("SHADER_KEY")), and the code's
+// comments name the members by those keys; raw_get resolves a member key to its group's, so every member takes the
+// group's value and a member key set in the environment or totk.ini does nothing (the members are not in known[]). A
+// group that keeps a member's name (TOTK_USNAP_FAST, TOTK_BIND_FAST) is not listed for that member. A group neither
+// the environment nor totk.ini sets (or sets empty) takes its metas[] row's default: cfg_get answers the group key and
+// each member key with it, so a member's own fallback (rt_knob's def) never applies and one row turns a group on or
+// off by default. One member reads
+// the group's value differently: bind_dirty (vk_exec_draw.c bind_inc_base) runs its own check, which is bind_inc's
+// check, only under TOTK_BIND_INC=check, where TOTK_BIND_FAST 1 and check both mean check; elsewhere TOTK_BIND_FAST=check
+// runs bind_dirty on (1), so bind_fast's and slot_desc's checks have the sparse path to compare with.
+static const struct { const char *member, *group; } GROUPS[] = {
+    {PREFIX "SHADER_KEY", PREFIX "DRAW_MEMO"},
+    {PREFIX "FB_KEY", PREFIX "DRAW_MEMO"},
+    {PREFIX "DRAWREST", PREFIX "DRAW_MEMO"},
+    {PREFIX "USNAP_HINT", PREFIX "USNAP_FAST"},
+    {PREFIX "USNAP_BINDS", PREFIX "USNAP_FAST"},
+    {PREFIX "PIPE_KEYGEN", PREFIX "PIPE_KEEP"},
+    {PREFIX "PIPE_VI", PREFIX "PIPE_KEEP"},
+    {PREFIX "PROG_OBJ", PREFIX "PROG_TRIM"},
+    {PREFIX "DRAWTRIM", PREFIX "PROG_TRIM"},
+    {PREFIX "BIND_DIRTY", PREFIX "BIND_FAST"},
+    {PREFIX "SLOT_DESC", PREFIX "BIND_FAST"},
+    {PREFIX "DESCWRITE", PREFIX "REC_COPY"},
+    {PREFIX "MAINCOPY", PREFIX "REC_COPY"},
+    {PREFIX "ENDHAND", PREFIX "REC_COPY"},
+};
+
+static const char *group_of(const char *name) {
+    for (size_t i = 0; i < sizeof GROUPS / sizeof *GROUPS; i++)
+        if (!strcasecmp(GROUPS[i].member, name)) return GROUPS[i].group;
+    return name;
+}
+
+// The group key (TOTK_DRAW_MEMO, ...) of a group key or a member key, else NULL.
+static const char *group_key(const char *name) {
+    for (size_t i = 0; i < sizeof GROUPS / sizeof *GROUPS; i++)
+        if (!strcasecmp(GROUPS[i].member, name) || !strcasecmp(GROUPS[i].group, name)) return GROUPS[i].group;
+    return NULL;
+}
+
 static const char *raw_get(const char *name) {
+    if (!strncmp(name, PREFIX, PREFIX_LEN)) name = group_of(name);
     const char *e = getenv(name);
     if (e || strncmp(name, PREFIX, PREFIX_LEN)) return e;
     int n = __atomic_load_n(&n_entries, __ATOMIC_ACQUIRE);
@@ -1236,16 +1299,22 @@ int cfg_screen_size(unsigned out[2]) {
 
 const char *cfg_get(const char *name) {
     const char *v = raw_get(name);
-    if (v || strncmp(name, PREFIX, PREFIX_LEN)) return v;
-    if ((v = preset_get(name))) return v;
+    if (strncmp(name, PREFIX, PREFIX_LEN) || (v && *v)) return v;
+    // Unset (or empty, for a group member): the preset, then the Go S table, then a group's metas[] default (GROUPS),
+    // then the Steam Deck table below. A set but empty value of a key outside a group stays empty, as before.
+    const char *d;
+    if (!v && (d = preset_get(name))) return d;
     int p = profile_of();
-    if (p == 2) {
+    if (!v && p == 2)
         for (size_t i = 0; i < sizeof GOS / sizeof *GOS; i++)
             if (!strcasecmp(GOS[i].key, name + PREFIX_LEN)) return GOS[i].value;
-        return NULL;
-    }
+    const char *g = group_key(name);
+    const CfgMeta *m = g ? cfg_meta(g) : NULL;
+    if (m) return m->def;
+    if (v || p == 2) return v;
     if (!p)
-        return screen_res[0] && !strcasecmp(name + PREFIX_LEN, "OUTPUT_RES") && shape_keeps_prompts() ? screen_res : NULL;
+        return screen_res[0] && !strcasecmp(name + PREFIX_LEN, "OUTPUT_RES") && shape_keeps_prompts() ? screen_res
+                                                                                                     : NULL;
     for (size_t i = 0; i < sizeof DECK / sizeof *DECK; i++)
         if (!strcasecmp(DECK[i].key, name + PREFIX_LEN)) return DECK[i].value;
     return NULL;
