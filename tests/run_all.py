@@ -92,6 +92,7 @@ TESTS = {
     'sync_ahead_check':         ('.venv', 'cc', ['--cc', '<cc>'], 'compiles the production sync-ahead wait selection'),
     'grass_writeback_check':    ('.venv', 'cc', ['--cc', '<cc>'], 'compiles the grass map fence write-back with a simulated GPU'),
     'audio_switch_test': ('.venv', 'cc', ['--cc', '<cc>'], 'checks audio-output switching with controlled SDL failures'),
+    'audio_category_check':     ('.venv', 'cc', ['--cc', '<cc>'], 'checks reused stream and PCM buffer categories'),
     'loadwin_pace':             ('.venv', 'cc', ['--cc', '<cc>'], 'compiles the loading window into a harness'),
     'save_symlink_test':        ('.venv', 'cc', ['--cc', '<cc>'], 'compiles plat_fs and save-tx helpers with clang'),
     'pgo_test':                 ('.venv', None, [], ''),
