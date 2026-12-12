@@ -158,7 +158,11 @@ static int remove_tree_impl(const char *path, int repair_work) {
     if (kind == PLAT_FS_DIR) {
         if (repair_work) plat_fs_prepare_dir_removal(path);
         Listing l;
-        list_dir(path, &l);
+        if (list_dir(path, &l)) {
+            remove_note(path);
+            listing_free(l.e, l.n);
+            return -1;
+        }
         for (int i = 0; i < l.n; i++) {
             char *child = join(path, l.e[i].name);
             bad |= remove_tree_impl(child, repair_work);
