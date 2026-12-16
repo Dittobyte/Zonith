@@ -52,11 +52,11 @@ static struct {
     VkSampler sampler;
     VkExecTarget scene, depth;         // the last G-buffer's scene colour and linear depth
     VkExecTarget sun;                  // this frame's half-resolution lighting target (is_lighting); no img: none seen
-    VkExecTarget encl;                 // the enclosure cube (is_enclosure), last seen at frame encl_frame; no img: none
-    uint64_t encl_frame;
     uint64_t sun_frame;                // gfx_counters.frames when sun was taken: it serves that frame only
     int sun_missing;                   // the last march had no sun visibility
     unsigned sun_frames, sun_lines;    // marches since the visibility was last found or lost; log lines written
+    VkTextureRef encl;                 // the last enclosure cube, without retaining its pin across frames
+    uint64_t encl_frame;
     int pending;                       // the composite into scene ran; the march waits for the next pass
     uint64_t c4;
 } C;
@@ -193,8 +193,8 @@ int vk_contact_plan(const VkExec *ex, int pass, VkExecJob *j) {
             return 0;
         }
         if (is_enclosure(ex)) {
-            C.encl = ex->color[0];   // a frame may hold more than one G-buffer pass: kept by frame, not reset there
-            C.encl_frame = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED);
+            C.encl = vk_texture_ref(ex->color[0].img);
+            C.encl_frame = frame_now();
             return 0;
         }
         if (is_lighting(ex)) {
@@ -216,11 +216,10 @@ int vk_contact_plan(const VkExec *ex, int pass, VkExecJob *j) {
     float px = u[7 * 4 + 0], py = u[8 * 4 + 1], zfar = u[14 * 4 + 1];
     if (!(ll > 1e-6f) || !(px > 0) || !(py > 0) || !(zfar > 1)) return 0;
     float w = (float)C.scene.width, h = (float)C.scene.height;
-    uint64_t fr = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED);
     *j = (VkExecJob){.scene = C.scene, .depth = C.depth, .sun = sun,
                      // The game renders one face per frame but skips some frames (about one in nine in the
                      // Rauru well): a cube from up to 30 frames back serves, or the march flickered on and off.
-                     .encl = fr - C.encl_frame <= 30 ? C.encl : (VkExecTarget){0},
+                     .encl = frame_now() - C.encl_frame <= 30 ? C.encl : (VkTextureRef){0},
                      .pc = {px, py, zfar, (float)C.strength / 100.0f,
                             lx / ll, ly / ll, lz / ll, 0.6f,
                             w, h, 1.0f / w, 1.0f / h,
@@ -239,9 +238,6 @@ void vk_contact_exec(VkExec *ex, const VkExecJob *j) {
     VkImageView sun = j->sun.img ? vk_exec_target_view(j->sun.img, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_VIEW_TYPE_2D,
                                                        VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1, 0)
                                  : VK_NULL_HANDLE;
-    VkImageView up = j->encl.img ? vk_exec_target_view(j->encl.img, VK_FORMAT_R16_SFLOAT, VK_IMAGE_VIEW_TYPE_2D,
-                                                       VK_IMAGE_ASPECT_COLOR_BIT, 0, 2, 1, 0)   // layer 2: +Y, up
-                                 : VK_NULL_HANDLE;
     // No sun visibility this frame: no contact shadows. Darkening every pixel instead made rooms and caves dark, where
     // every march toward the sun meets the roof or rock, and the march's streaks drew thin dark lines on the walls. The
     // log says when the visibility goes missing and when it comes back.
@@ -258,6 +254,14 @@ void vk_contact_exec(VkExec *ex, const VkExecJob *j) {
     }
     C.sun_frames++;
     if (!sun) return;
+    VkImageView up = VK_NULL_HANDLE;
+    if (j->encl.use_seq) {
+        vk_texture_lock();
+        const VkTexImage *cube = vk_texture_resolve_locked(j->encl);
+        if (cube) up = vk_exec_target_view(cube, VK_FORMAT_R16_SFLOAT, VK_IMAGE_VIEW_TYPE_2D,
+                                           VK_IMAGE_ASPECT_COLOR_BIT, 0, 2, 1, 0);   // layer 2: +Y, up
+        vk_texture_unlock();
+    }
     // A full barrier that also takes the images in the feedback layout back to GENERAL (vk_exec.c barrier_to): the
     // G-buffer's linear depth and scene colour are such images once a draw sampled them in their own pass, and the march
     // binds them in GENERAL. A memory barrier alone left them in ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT.

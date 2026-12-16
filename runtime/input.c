@@ -3,14 +3,15 @@
 // bindings are the tables in input_map.c (totk.ini overrides them). The keyboard and the mouse come from the window
 // system's back end (input_wsys.h: input_win.c with Win32, input_sdl.c with SDL), which also owns the cursor capture.
 // Keys and their map: docs/controls.md.
-// The gamepad also rumbles (input_rumble) and, when it has a gyro and an accelerometer, feeds the six-axis sensor.
-// One thread (pad_main) updates and reads SDL's gamepads after the start, under `sdl_lock`: it updates the gamepads,
-// opens and closes them, and publishes their buttons and axes as a snapshot (`snap`, under `lock`). The game's poll
-// and the menu read the snapshot only, so no guest thread waits for an SDL update (see pad_main). The rumble writes
-// have their own thread (rumble_main), and the gyro calibration (input_motion_calibrate) and the text entry
-// (swkbd_sdl.c) make SDL calls on their callers' threads. With pad_thread = 0 (pad_threaded) the thread that polls
-// updates the gamepads and takes the snapshot itself (pad_refresh), SDL's event pump and its events stay as SDL has
-// them, and pad_main only reads the motion sensors.
+// The gamepad also rumbles (input_rumble) and, when it has a gyro and an accelerometer, feeds the six-axis sensor from a
+// thread of its own (input_motion_start).
+//
+// Every SDL gamepad call runs on the gamepad thread (pad_main) or under sdl_lock, never on a thread that waits for it:
+// SDL_UpdateGamepads runs SDL's device detection, and a controller that connects or drops makes it open the device and
+// talk to it (a Switch Pro Controller's handshake, HID enumeration) for hundreds of milliseconds, under SDL's joystick
+// lock, which every other SDL gamepad call takes too. The game polls nn::hid on its own threads every frame, so it
+// reads the state the gamepad thread last published (pad_now) under `lock`, which nothing holds across an SDL call. The
+// rumble writes run on their own thread (rumble_main).
 #include <math.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -33,10 +34,13 @@
 enum { STICK_MAX = 32767, STICK_DIR = 16384, TRIGGER_ON = 16384, RESCAN_MS = 1000 };
 
 static PlatMutex lock = PLAT_MUTEX_INIT;
-// The SDL gamepad calls after start() and what they work on (pad, motion_extra, the scan and sensor state). Taken
-// before `lock` when both are needed, never inside it; start() itself runs under `lock` before pad_main exists.
+// The gamepad's SDL objects and every SDL gamepad call (pad, motion_extra, pad_hidden, next_scan, next_motion_scan,
+// sensor_pad, sensor_ok, pad_rumble). Taken before `lock`, never while holding it: a thread that holds `lock` never waits
+// for SDL.
 static PlatMutex sdl_lock = PLAT_MUTEX_INIT;
-static int state;                    // 0 not started, 1 running, -1 disabled or SDL failed
+// 0 not started, 3 SDL starting on the gamepad thread (keyboard only until it is up), 1 running, 2 keyboard only (SDL
+// failed), -1 disabled. Written under `lock` (and sdl_lock from 3 on).
+static int state;
 static volatile int32_t g_block, g_menu;   // text entry / host menu: 0 off, 1 open, 2 waiting for release
 // The device the player used last (input_kbm_last): 1 keyboard and mouse, 0 the gamepad. A pad counts once a button is
 // down or a stick is past half way (a drifting stick never switches), the mouse once it moved MOUSE_USED raw counts
@@ -52,67 +56,24 @@ static void rumble_cancel(void);
 static int pad_rumble;               // the open gamepad has rumble motors
 static volatile int32_t pad_labels[4];  // ... and the labels of its south, east, west, north buttons (PAD_LABEL_*), any thread
 static int pad_east_a;               // ... and labels its east face button A (Nintendo layout under TOTK_PAD_LAYOUT=auto)
-static unsigned pad_gen;             // counts the gamepads opened (scan_pads), so the poll sees another one
 static int pad_layout = -1;          // PAD_LAYOUT_* in effect for the open gamepad, -1 to pick again; live (cfg_version)
-static unsigned pad_layout_seen, pad_layout_gen;
+static unsigned pad_layout_seen;
 static volatile int32_t pad_layout_shown = -1;   // pad_layout for the menu (any thread), -1 without a gamepad
 // Steam Input: a game Steam starts gets SDL_GAMECONTROLLER_IGNORE_DEVICES, the vendor/product pairs of the controllers
 // Steam reads itself, and sees Steam's virtual gamepad in their place. That pad has no motion sensors, so a Steam
 // Controller, a Steam Deck or a DualSense under Steam Input gives no gyro. steam_reveal keeps the list here and clears
 // the hint: the buttons and sticks still come from the virtual pad (scan_pads skips the listed devices, so Steam's
 // remapping holds and nothing is read twice), and only the sensors come from the real controller (motion_source).
-enum { STEAM_HIDDEN_MAX = 64 };
-static uint16_t steam_hidden[STEAM_HIDDEN_MAX][2];   // vendor, product
+static uint16_t (*steam_hidden)[2];   // vendor, product
 static int steam_hidden_n;
 static SDL_Gamepad *motion_extra;    // the hidden controller opened for its sensors only, NULL none
 static int pad_hidden;               // the open gamepad is a controller Steam hid (scan_pads' fallback)
 static uint64_t next_motion_scan;
-static SDL_JoystickID sensor_pad;    // the gamepad whose sensors pad_main set up, 0 none
+static SDL_JoystickID sensor_pad;    // the gamepad whose sensors the motion thread set up, 0 none
 static int sensor_ok;                // ... and it has both sensors, enabled
-static PlatMutex calib_lock = PLAT_MUTEX_INIT;   // guards calib_pad_name; held for the copy only
+static int motion_want;              // the game started the six-axis sensor (or the menu calibrates): the gamepad thread
+                                     // reads the sensors; under lock
 static char calib_pad_name[128];     // the controller the bias belongs to; empty when there is none
-
-// The open gamepad as pad_main read it last (pad_sample), under `lock`: what the game's poll and the menu get.
-// pd[PAD_*] != 0 held, pd[PAD_GUIDE] the Home / Guide button (no Switch button); trig the trigger axes 0..32767; ax the
-// raw SDL stick axes (left x, left y, right x, right y; down is +y); gen and east_a as pad_gen and pad_east_a then.
-#define PAD_GUIDE PAD_COUNT
-typedef struct { int on, east_a; unsigned gen; uint8_t pd[PAD_COUNT + 1]; int16_t trig[2], ax[4]; } PadSnap;
-static PadSnap snap;
-static void pad_thread_start(void);
-// TOTK_PAD_THREAD (read once): 1 the gamepad thread updates SDL's gamepads and publishes the snapshot (pad_main), 0
-// the thread that polls does (pad_refresh). On by default in the Linux build, where it ran (a Steam Deck); off on
-// Windows, where a poll reads the gamepad at once as before.
-static int pad_threaded(void) {
-    static volatile int32_t on = -1;   // read by the first polls of several threads
-    int32_t v = __atomic_load_n(&on, __ATOMIC_RELAXED);
-    if (v < 0) {
-#ifdef _WIN32
-        v = rt_knob("PAD_THREAD", "0") != 0;
-#else
-        v = rt_knob("PAD_THREAD", "1") != 0;
-#endif
-        __atomic_store_n(&on, v, __ATOMIC_RELAXED);
-    }
-    return v;
-}
-
-int input_pad_threaded(void) { return pad_threaded(); }
-static volatile int32_t motion_on;   // the game or the menu asked for motion: pad_main reads the sensors
-
-// When the game polled, so that pad_main can read the gamepad just before the next poll. Any thread; a lost update
-// costs one aimed update. poll_at: the newest poll (plat_now_ns); poll_gap: the time between the two polls before it.
-// TotK polls twice a frame in the world, at uneven distances (once in its menus), so the gap before the next poll is
-// about the one before the last. Polls closer than POLL_SAME_NS count as one.
-static volatile uint64_t poll_at, poll_gap, poll_gap_last;
-#define POLL_SAME_NS 1000000ull
-
-static void poll_note(void) {
-    uint64_t now = plat_now_ns(), last = __atomic_load_n(&poll_at, __ATOMIC_RELAXED);
-    if (now - last < POLL_SAME_NS) return;
-    __atomic_store_n(&poll_gap, __atomic_load_n(&poll_gap_last, __ATOMIC_RELAXED), __ATOMIC_RELAXED);
-    __atomic_store_n(&poll_gap_last, now - last, __ATOMIC_RELAXED);
-    __atomic_store_n(&poll_at, now, __ATOMIC_RELAXED);
-}
 
 // SDL buttons of the gamepad inputs (input_map.h PAD_*), by position; PAD_ZL and PAD_ZR are the triggers (axes).
 static const SDL_GamepadButton pad_sdl[PAD_COUNT] = {
@@ -126,6 +87,13 @@ static const SDL_GamepadButton pad_sdl[PAD_COUNT] = {
     [PAD_LPADDLE2] = SDL_GAMEPAD_BUTTON_LEFT_PADDLE2, [PAD_RPADDLE2] = SDL_GAMEPAD_BUTTON_RIGHT_PADDLE2,
     [PAD_TOUCHPAD] = SDL_GAMEPAD_BUTTON_TOUCHPAD,
 };
+
+// The open gamepad as the gamepad thread last read it (pad_sample): inputs by position (pd[PAD_*] != 0 held),
+// [PAD_GUIDE] the Home / Guide button (no Switch button), and every axis. Under lock.
+#define PAD_GUIDE PAD_COUNT
+typedef struct { uint8_t pd[PAD_COUNT + 1]; int16_t axis[SDL_GAMEPAD_AXIS_COUNT]; } PadState;
+static PadState pad_now;
+static int pad_now_on;               // a gamepad is open and connected; under lock
 
 // TOTK_INPUT_SCRIPT=<file>: lines "<frame> <button> [hold]", "<frame> LSTICK|RSTICK <x> <y> [hold]", "<frame> MOUSE
 // <dx> <dy>" or "<frame> WHEEL <notches>" (+ away from the player), ORed into the real input.
@@ -143,7 +111,8 @@ static const struct { const char *name; int bit; } script_buttons[] = {
 };
 static ScriptEv *script_ev;
 static int script_n, script_state;   // 0 not loaded, 1 loaded
-static int script_mixed;             // the script has timed lines: its untimed ones end where the world clock starts
+static int script_mixed;             // untimed events end where the world clock starts
+static const char world_marker[] = "# TOTK_INPUT_RECORD world clock started";
 static int32_t script_mouse[2];      // one-shot raw counts, consumed by the camera hook; under lock
 static int32_t script_wheel;         // one-shot wheel notches, taken with the real ones (wheel_stick); under lock
 
@@ -159,6 +128,9 @@ static void script_load(void) {
         ln++;
         // Editors may save the script as UTF-8 with a BOM; it is not part of the first event's time.
         if (ln == 1 && !strncmp(line, "\xef\xbb\xbf", 3)) memmove(line, line + 3, strlen(line + 3) + 1);
+        // A recording may have no timed input at all. Still stop its menu inputs on a faster load.
+        if (strcspn(line, "\r\n") == sizeof world_marker - 1 && !strncmp(line, world_marker, sizeof world_marker - 1))
+            script_mixed = 1;
         char *h = strchr(line, '#');
         if (h) *h = 0;
         char name[32];
@@ -239,7 +211,8 @@ static void script_apply(uint64_t *b, int32_t sl[2], int32_t sr[2]) {
 // TOTK_INPUT_RECORD=<file>: writes the merged input as TOTK_INPUT_SCRIPT lines, one per button press and per stick
 // segment, so a played session replays as a script. A stick segment ends when an axis moves by more than REC_STICK_STEP.
 // An event that begins on the world clock is written timed ("@<ms>", hold in ms), one before it in ticks
-// (frame_step_ticks). When the world clock starts, held buttons and sticks are cut there and go on as timed events.
+// (frame_step_ticks). When the world clock starts, menu holds are closed and only what is still down continues
+// as a timed event. The marker line makes a replay stop those menu holds there even when nothing continues.
 enum { REC_STICK_STEP = 2048 };
 static FILE *rec;
 static int rec_state;                // 0 not opened, 1 recording, -1 off
@@ -299,19 +272,20 @@ static void rec_apply(uint64_t b, const int32_t sl[2], const int32_t sr[2]) {
     uint64_t fr = frame_step_ticks();
     int64_t w = frame_step_world_us();
     int wrote = 0;
-    if (w >= 0 && rec_last_w < 0) {   // the world clock starts: what is held goes on as timed events from @0
+    if (w >= 0 && rec_last_w < 0) {
+        // End menu holds here. Let the ordinary poll below start only what is still down, using
+        // the current axes. Reopening the old state first would replay a release as a 1 ms tap.
+        fprintf(rec, "%s\n", world_marker);
         for (int i = 0; i < 16; i++)
             if (rec_down[i]) {
                 rec_line(rec_down[i] - 1, -1, fr, -1, script_buttons[i].name);
-                rec_down[i] = fr + 1, rec_down_w[i] = w;
-                wrote = 1;
+                rec_down[i] = 0;
             }
-        for (int s = 0; s < 2; s++)
-            if (rec_stick_from[s]) {
-                rec_close_stick(s, fr, -1);
-                rec_stick_from[s] = fr + 1, rec_stick_w[s] = w;
-                wrote = 1;
-            }
+        for (int s = 0; s < 2; s++) {
+            rec_close_stick(s, fr, -1);
+            rec_stick[s][0] = rec_stick[s][1] = 0;
+        }
+        wrote = 1;
     }
     rec_last_w = w;
     for (int i = 0; i < 16; i++) {
@@ -515,10 +489,9 @@ static float stick_dead_get(int s) {
     return stick_dead[s];
 }
 
-// One gamepad stick of the snapshot (ax: its x and y) through the dead zone; SDL's Y grows downwards, the Switch's
-// upwards.
-static void stick(const int16_t ax[2], float dead, int32_t out[2]) {
-    input_pad_stick(ax[0], -(int32_t)ax[1], dead, out);
+// One gamepad stick through the dead zone; SDL's Y grows downwards, the Switch's upwards. Under lock.
+static void stick(SDL_GamepadAxis ax, SDL_GamepadAxis ay, float dead, int32_t out[2]) {
+    input_pad_stick(pad_now.axis[ax], -(int32_t)pad_now.axis[ay], dead, out);
 }
 
 // Before SDL_Init: keep the controllers Steam hid (steam_hidden) and let SDL open them. The list is
@@ -526,7 +499,15 @@ static void stick(const int16_t ax[2], float dead, int32_t out[2]) {
 static void steam_reveal(void) {
     const char *e = getenv("SDL_GAMECONTROLLER_IGNORE_DEVICES");
     if (!e || !*e || !cfg_bool("TOTK_MOTION")) return;
-    for (const char *s = e; *s && steam_hidden_n < STEAM_HIDDEN_MAX;) {
+    // Clearing SDL's hint exposes the whole list. Keep every pair for the lifetime of the gamepad thread,
+    // or leave the hint intact so Steam still owns the buttons if allocation fails.
+    if (steam_hidden) return;
+    size_t count = 1;
+    for (const char *s = e; *s; s++)
+        if (*s == ',') count++;
+    steam_hidden = calloc(count, sizeof *steam_hidden);
+    if (!steam_hidden) return;
+    for (const char *s = e; *s;) {
         unsigned v, p;
         int used = 0;
         if (sscanf(s, " %x/%x%n", &v, &p, &used) == 2 && used > 0) {
@@ -539,7 +520,11 @@ static void steam_reveal(void) {
         if (!c) break;
         s = c + 1;
     }
-    if (!steam_hidden_n) return;
+    if (!steam_hidden_n) {
+        free(steam_hidden);
+        steam_hidden = NULL;
+        return;
+    }
     // The environment outranks a hint of normal priority, so this one overrides it
     SDL_SetHintWithPriority(SDL_HINT_GAMECONTROLLER_IGNORE_DEVICES, "", SDL_HINT_OVERRIDE);
     rt_log("input: Steam Input hides %d controller type(s); buttons stay on Steam's virtual gamepad, motion is read "
@@ -575,11 +560,11 @@ static int has_motion(SDL_Gamepad *g) {
 
 // Valve's own controller (28de:1205/12fe) behind Steam's virtual pad: unlike every other controller, un-hiding it
 // from SDL (steam_reveal) is not enough - Steam/SDL's own Steam Deck driver resets its sensor state regardless, so
-// the six-axis sensor keeps reading at rest. deck_imu.c reads it directly from its hidraw node instead.
+// the six-axis sensor keeps reading at rest. deck_imu.c reads it directly from its hidraw node instead (pad_main).
 static DeckImu deck_imu = {.fd = -1};
-// True while the button pad in use is Steam's virtual one and the real controller behind it (SDL_GetGamepadVendor,
-// GamepadProduct on a Steam virtual pad: the ids of the controller behind it, raw_ids above) is Valve's own - the
-// case motion_source()'s normal SDL-sensor path cannot read correctly (its "live motion" is Steam/SDL's Deck driver
+// Under sdl_lock. True while the button pad in use is Steam's virtual one and the real controller behind it
+// (SDL_GetGamepadVendor, GamepadProduct on a Steam virtual pad: the ids of the controller behind it) is Valve's own -
+// the case motion_source()'s SDL-sensor path cannot read correctly (its "live motion" is Steam/SDL's Deck driver
 // resetting the sensor state, not real samples; see the comment above deck_imu).
 static int deck_imu_candidate(const char **why) {
     if (!steam_hidden_n) { *why = "steam_hidden_n is 0"; return 0; }
@@ -604,19 +589,11 @@ static int unhidden_pad_present(void) {
     return found;
 }
 
-static void copy_name(char *dst, size_t cap, const char *src);
-
-static void calib_name_set(const char *name) {
-    plat_mutex_lock(&calib_lock);
-    copy_name(calib_pad_name, sizeof calib_pad_name, name);
-    plat_mutex_unlock(&calib_lock);
-}
-
 // Open the first gamepad when none is open or the open one went away; logs once per change. A controller Steam hid
 // (steam_hidden) is taken only when no other gamepad is there, e.g. while Steam's virtual pad is not up yet, and gives
-// way to the virtual pad once it is (pad_main looks again every RESCAN_MS while pad_hidden): otherwise Steam's
+// way to the virtual pad once it is (pad_physical looks again every RESCAN_MS while pad_hidden): otherwise Steam's
 // remapping would be lost for the session. The hidden controller then stays open for its sensors (motion_extra), so
-// its bias and orientation go on. Under sdl_lock (pad_main, pad_refresh), or in start().
+// its bias and orientation go on. Under sdl_lock.
 static void scan_pads(void) {
     if (pad && SDL_GamepadConnected(pad)) {
         if (!pad_hidden || !unhidden_pad_present()) return;
@@ -634,7 +611,9 @@ static void scan_pads(void) {
         SDL_CloseGamepad(pad); pad = NULL; sensor_pad = 0; sensor_ok = 0;
         // Its bias and an attempt collecting from it go with it; the next pad gets its own in pad_bias_select.
         motion_bias_reset(motion_global());
-        calib_name_set("");
+        plat_mutex_lock(&lock);
+        calib_pad_name[0] = 0;
+        plat_mutex_unlock(&lock);
         plat_xchg32(&pad_layout_shown, -1);
         for (int i = 0; i < 4; i++) plat_xchg32(&pad_labels[i], PAD_LABEL_NONE);
         rt_log("input: gamepad disconnected");
@@ -653,7 +632,11 @@ static void scan_pads(void) {
     pad_hidden = steam_hidden_n && steam_hidden_id(SDL_GetGamepadID(pad));
     pad_rumble = SDL_GetBooleanProperty(SDL_GetGamepadProperties(pad), SDL_PROP_GAMEPAD_CAP_RUMBLE_BOOLEAN, false);
     plat_xchg32(&rumble_ready, pad_rumble);
-    pad_east_a = SDL_GetGamepadButtonLabel(pad, SDL_GAMEPAD_BUTTON_EAST) == SDL_GAMEPAD_BUTTON_LABEL_A;
+    int east_a = SDL_GetGamepadButtonLabel(pad, SDL_GAMEPAD_BUTTON_EAST) == SDL_GAMEPAD_BUTTON_LABEL_A;
+    plat_mutex_lock(&lock);
+    pad_east_a = east_a;
+    pad_layout = -1;
+    plat_mutex_unlock(&lock);
     for (int i = 0; i < 4; i++) {
         SDL_GamepadButtonLabel lb = SDL_GetGamepadButtonLabel(pad, pad_sdl[PAD_SOUTH + i]);
         plat_xchg32(&pad_labels[i], lb == SDL_GAMEPAD_BUTTON_LABEL_A          ? PAD_LABEL_A
@@ -666,42 +649,22 @@ static void scan_pads(void) {
                                             : lb == SDL_GAMEPAD_BUTTON_LABEL_TRIANGLE ? PAD_LABEL_TRIANGLE
                                                                                       : PAD_LABEL_NONE);
     }
-    pad_gen++;   // the poll picks the layout again (pad_layout_get)
     int motion = SDL_GamepadHasSensor(pad, SDL_SENSOR_GYRO) && SDL_GamepadHasSensor(pad, SDL_SENSOR_ACCEL);
     uint16_t rv, rp;
     raw_ids(SDL_GetGamepadID(pad), &rv, &rp);
     rt_log("input: gamepad \"%s\" %04x:%04x%s (%s, %s, east button %s)", SDL_GetGamepadName(pad), rv, rp,
            steam_virtual(pad) ? " Steam Input" : "", pad_rumble ? "rumble" : "no rumble",
-           motion ? "gyro and accelerometer" : "no motion sensors", pad_east_a ? "labelled A" : "not labelled A");
-}
-
-// Under sdl_lock (pad_main, pad_refresh), or in start(): the open gamepad's inputs by position as SDL has them now, for the
-// snapshot; on = 0 without a connected gamepad.
-static void pad_sample(PadSnap *s) {
-    *s = (PadSnap){.gen = pad_gen, .east_a = pad_east_a};
-    if (!pad || !SDL_GamepadConnected(pad)) return;
-    s->on = 1;
-    s->trig[0] = SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_LEFT_TRIGGER);
-    s->trig[1] = SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER);
-    for (int p = PAD_SOUTH; p < PAD_ZL; p++) s->pd[p] = SDL_GetGamepadButton(pad, pad_sdl[p]);
-    s->pd[PAD_ZL] = s->trig[0] > TRIGGER_ON;
-    s->pd[PAD_ZR] = s->trig[1] > TRIGGER_ON;
-    for (int p = PAD_ZR + 1; p < PAD_COUNT; p++) s->pd[p] = SDL_GetGamepadButton(pad, pad_sdl[p]);   // false without paddles or touchpad
-    s->pd[PAD_GUIDE] = SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_GUIDE);
-    static const SDL_GamepadAxis axes[4] = {SDL_GAMEPAD_AXIS_LEFTX, SDL_GAMEPAD_AXIS_LEFTY, SDL_GAMEPAD_AXIS_RIGHTX,
-                                            SDL_GAMEPAD_AXIS_RIGHTY};
-    for (int i = 0; i < 4; i++) s->ax[i] = SDL_GetGamepadAxis(pad, axes[i]);
+           motion ? "gyro and accelerometer" : "no motion sensors", east_a ? "labelled A" : "not labelled A");
 }
 
 // Under lock: the layout of the open gamepad, picked again when a setting or the gamepad changed; logs each change.
 static int pad_layout_get(void) {
     unsigned ver = cfg_version();
-    if (pad_layout >= 0 && ver == pad_layout_seen && snap.gen == pad_layout_gen) return pad_layout;
-    int was = snap.gen == pad_layout_gen ? pad_layout : -1;   // another gamepad: the line shows again
+    if (pad_layout >= 0 && ver == pad_layout_seen) return pad_layout;
     pad_layout_seen = ver;
-    pad_layout_gen = snap.gen;
+    int was = pad_layout;
     const char *set = cfg_value("TOTK_PAD_LAYOUT");
-    pad_layout = input_pad_layout_pick(set, snap.east_a);
+    pad_layout = input_pad_layout_pick(set, pad_east_a);
     if (pad_layout != was)
         rt_log("input: gamepad layout %s (pad_layout = %s)", pad_layout == PAD_LAYOUT_XBOX ? "xbox" : "nintendo", set);
     plat_xchg32(&pad_layout_shown, pad_layout);
@@ -757,6 +720,25 @@ static bool test_pad_rumble(void *userdata, Uint16 low, Uint16 high) {
     return true;
 }
 
+// TOTK_TEST_PAD_STALL=<ms>,<s>: every <s> seconds one update of the test gamepad (inside SDL_UpdateGamepads, under SDL's
+// joystick lock) takes <ms> ms, as SDL's device detection does when a controller connects or drops (a Switch Pro
+// Controller's handshake), to show that the game's poll does not wait for it.
+static void test_pad_update(void *userdata) {
+    (void)userdata;
+    static int ms = -1, every;
+    static uint64_t next;
+    if (ms < 0) {
+        const char *e = cfg_get("TOTK_TEST_PAD_STALL");
+        if (!e || sscanf(e, "%d,%d", &ms, &every) != 2 || every <= 0) ms = 0;
+        next = plat_now_ns() + (uint64_t)every * 1000000000ull;
+    }
+    if (ms <= 0 || plat_now_ns() < next) return;
+    next = plat_now_ns() + (uint64_t)every * 1000000000ull;
+    rt_log("input: test gamepad update stalls %d ms", ms);
+    plat_wait_ns((uint64_t)ms * 1000000ull);
+}
+
+// Under sdl_lock, on the gamepad thread.
 static void test_pad_attach(void) {
     static SDL_Joystick *joy;   // kept open: a virtual joystick's axes are set through an open handle
     const char *e = cfg_get("TOTK_TEST_PAD");
@@ -773,6 +755,7 @@ static void test_pad_attach(void) {
     d.nbuttons = SDL_GAMEPAD_BUTTON_COUNT;
     d.name = "TotK test gamepad";
     if (test_pad_rumble_ms() > 0) d.Rumble = test_pad_rumble;
+    d.Update = test_pad_update;
     SDL_JoystickID id = SDL_AttachVirtualJoystick(&d);
     joy = id ? SDL_OpenJoystick(id) : NULL;
     if (!joy) {
@@ -786,10 +769,20 @@ static void test_pad_attach(void) {
     rt_log("input: test gamepad attached, sticks at %d,%d %d,%d", v[0], v[1], v[2], v[3]);
 }
 
+static void pad_main(void *arg);
+
+// Under lock, from the first poll: SDL starts on the gamepad thread, so the game's thread does not wait for SDL_Init
+// and the first device scan; the keyboard works meanwhile.
 static void start(void) {
     binds_refresh();
     const char *e = cfg_get("TOTK_INPUT");
     if (e && !strcmp(e, "none")) { state = -1; rt_log("input: disabled (TOTK_INPUT=none)"); return; }
+    state = 3;
+    if (!plat_thread_spawn(pad_main, NULL, "gamepad", 0)) rt_fatal("input: cannot start the gamepad thread");
+}
+
+// Under sdl_lock, on the gamepad thread: SDL's gamepad support; 1 if it is up.
+static int sdl_start(void) {
     steam_reveal();
     // SDL drops gamepad button presses and stick movements (and leaves the polled state unchanged) while its own
     // window lacks keyboard focus (SDL_PrivateJoystickShouldIgnoreEvent in SDL_joystick.c; centring and releases
@@ -812,39 +805,14 @@ static void start(void) {
     else
         rt_log("input: the gamepad pauses while the window has no focus (%s)",
                strcmp(bg, "0") ? "Steam started the game; pad_background = 1 keeps it" : "pad_background = 0");
-    // With the gamepad subsystem up, SDL's event pump (the window thread, gfx_window_sdl.c) would update the
-    // joysticks too, and wake a thousand times a second for it while a gamepad is open (SDL_events.c
-    // SDL_events_get_polling_interval). pad_main is the one that updates them: the pump leaves them alone and the
-    // window thread sleeps until an event comes.
-    if (pad_threaded()) SDL_SetHint(SDL_HINT_AUTO_UPDATE_JOYSTICKS, "0");
-    if (!SDL_Init(SDL_INIT_GAMEPAD)) { state = -1; rt_log("input: SDL gamepad init failed (%s), keyboard only", SDL_GetError()); }
-    else state = 1;
-    if (state == 1 && pad_threaded()) {
-        // No SDL event per changed axis or report: the state is read by polling (pad_sample; SDL keeps it with the
-        // events off, SDL_joystick.c SDL_SendJoystickAxis), and each event would wake the window thread, which
-        // drains the queue, some 250 times a second for a stick's noise. Connect and disconnect events stay, and
-        // the button events: the text entry reads SDL_EVENT_GAMEPAD_BUTTON_DOWN (swkbd_sdl.c), which SDL makes
-        // from the joystick's button and hat events (SDL_gamepad.c SDL_GamepadEventWatcher). A button that a
-        // mapping binds to an axis needs the joystick's axis event for that: the text entry turns it on while its
-        // window is open (swkbd_sdl.c open_box).
-        static const Uint32 quiet[] = {
-            SDL_EVENT_JOYSTICK_AXIS_MOTION, SDL_EVENT_JOYSTICK_BALL_MOTION, SDL_EVENT_JOYSTICK_BATTERY_UPDATED,
-            SDL_EVENT_JOYSTICK_UPDATE_COMPLETE, SDL_EVENT_GAMEPAD_AXIS_MOTION, SDL_EVENT_GAMEPAD_TOUCHPAD_DOWN,
-            SDL_EVENT_GAMEPAD_TOUCHPAD_MOTION, SDL_EVENT_GAMEPAD_TOUCHPAD_UP, SDL_EVENT_GAMEPAD_SENSOR_UPDATE,
-            SDL_EVENT_GAMEPAD_UPDATE_COMPLETE};
-        for (size_t i = 0; i < sizeof quiet / sizeof *quiet; i++) SDL_SetEventEnabled(quiet[i], false);
+    if (!SDL_Init(SDL_INIT_GAMEPAD)) {
+        rt_log("input: SDL gamepad init failed (%s), keyboard only", SDL_GetError());
+        return 0;
     }
-    if (state == 1) test_pad_attach();
-    if (state == 1) {
-        // The first scan and snapshot are made here, so the first poll already has the gamepad; pad_main goes on
-        // (pad_thread = 0: pad_refresh does, and the thread starts with the motion sensors)
-        scan_pads();
-        if (!pad) rt_log("input: no gamepad (keyboard only until one is connected)");
-        SDL_UpdateGamepads();
-        pad_sample(&snap);
-        if (pad_threaded()) pad_thread_start();
-    }
-    if (state == -1) state = 2;   // keyboard only
+    test_pad_attach();
+    scan_pads();
+    if (!pad) rt_log("input: no gamepad (keyboard only until one is connected)");
+    return 1;
 }
 
 static void stick_bits(uint64_t *b, int32_t x, int32_t y, int first) {
@@ -957,56 +925,50 @@ static void wheel_route(uint64_t *bp, int32_t sl[2], int32_t sr[2]) {
     else pick(&sl[0], &sl[1], 0, v);
 }
 
-// pad_thread = 0: the thread that reads the gamepad updates SDL's gamepads, opens one when needed and takes the
-// snapshot itself, before it takes `lock` for the read, as the poll did before the gamepad thread existed.
-static void pad_refresh(void) {
-    if (pad_threaded()) return;
-    plat_mutex_lock(&sdl_lock);
-    plat_mutex_lock(&lock);
-    if (!state) start();
-    int up = state == 1;
-    plat_mutex_unlock(&lock);
-    if (up) {
-        if ((!pad || !SDL_GamepadConnected(pad) || pad_hidden) && plat_now_ms() >= next_scan) {
-            next_scan = plat_now_ms() + RESCAN_MS;
-            scan_pads();
-        }
-        SDL_UpdateGamepads();
-        PadSnap s;
-        pad_sample(&s);
-        plat_mutex_lock(&lock);
-        snap = s;
-        plat_mutex_unlock(&lock);
-    }
-    plat_mutex_unlock(&sdl_lock);
+// Under sdl_lock, on the gamepad thread: the open gamepad read into s (scanning for one when none is open, or while the
+// open one is a controller Steam hid); 0 without a connected gamepad.
+static int pad_sample(PadState *s) {
+    if ((!pad || !SDL_GamepadConnected(pad) || pad_hidden) && plat_now_ns() / 1000000u >= next_scan) { next_scan = plat_now_ns() / 1000000u + RESCAN_MS; scan_pads(); }
+    SDL_UpdateGamepads();
+    if (!pad || !SDL_GamepadConnected(pad)) return 0;
+    for (int a = 0; a < SDL_GAMEPAD_AXIS_COUNT; a++) s->axis[a] = SDL_GetGamepadAxis(pad, (SDL_GamepadAxis)a);
+    for (int p = PAD_SOUTH; p < PAD_ZL; p++) s->pd[p] = SDL_GetGamepadButton(pad, pad_sdl[p]);
+    s->pd[PAD_ZL] = s->axis[SDL_GAMEPAD_AXIS_LEFT_TRIGGER] > TRIGGER_ON;
+    s->pd[PAD_ZR] = s->axis[SDL_GAMEPAD_AXIS_RIGHT_TRIGGER] > TRIGGER_ON;
+    for (int p = PAD_ZR + 1; p < PAD_COUNT; p++) s->pd[p] = SDL_GetGamepadButton(pad, pad_sdl[p]);   // false without paddles or touchpad
+    s->pd[PAD_GUIDE] = SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_GUIDE);
+    return 1;
 }
 
-// Under lock, state 1: the open gamepad's inputs by position (pd[PAD_*] != 0 held) as of the snapshot; 0 without a
-// connected gamepad.
+// Under lock, state 1: the open gamepad's inputs by position (pd[PAD_*] != 0 held), as the gamepad thread last read
+// them; 0 without a connected gamepad.
 static int pad_physical(uint8_t pd[PAD_COUNT]) {
-    if (!snap.on) return 0;
-    memcpy(pd, snap.pd, PAD_COUNT);
+    if (!pad_now_on) return 0;
+    memcpy(pd, pad_now.pd, PAD_COUNT);
     return 1;
 }
 
 // Under lock, state 1: the open gamepad's buttons (Switch bits after TOTK_PAD_LAYOUT and the TOTK_BIND_* lines) and
-// sticks, from the snapshot; 0 without a connected gamepad.
+// sticks; 0 without a connected gamepad.
 // Under lock: the last pad_read's inputs by position, [PAD_GUIDE] the Home / Guide button (no Switch button), and its
 // left and right trigger axes, 0..32767: what the gamepad combos and the free camera read
 static uint8_t pad_seen[PAD_COUNT + 1];
 static int16_t trigger_seen[2];
 
 static int pad_read(uint64_t *b, int32_t sl[2], int32_t sr[2]) {
-    if (!snap.on) {
+    uint8_t pd[PAD_COUNT] = {0};
+    if (!pad_physical(pd)) {
         memset(pad_seen, 0, sizeof pad_seen);
         memset(trigger_seen, 0, sizeof trigger_seen);
         return 0;
     }
-    memcpy(pad_seen, snap.pd, sizeof pad_seen);
-    memcpy(trigger_seen, snap.trig, sizeof trigger_seen);
-    *b |= input_map_pad_buttons(snap.pd, pad_layout_get());
-    stick(&snap.ax[0], stick_dead_get(0), sl);
-    stick(&snap.ax[2], stick_dead_get(1), sr);
+    memcpy(pad_seen, pd, sizeof pd);
+    pad_seen[PAD_GUIDE] = pad_now.pd[PAD_GUIDE];
+    trigger_seen[0] = pad_now.axis[SDL_GAMEPAD_AXIS_LEFT_TRIGGER];
+    trigger_seen[1] = pad_now.axis[SDL_GAMEPAD_AXIS_RIGHT_TRIGGER];
+    *b |= input_map_pad_buttons(pd, pad_layout_get());
+    stick(SDL_GAMEPAD_AXIS_LEFTX, SDL_GAMEPAD_AXIS_LEFTY, stick_dead_get(0), sl);
+    stick(SDL_GAMEPAD_AXIS_RIGHTX, SDL_GAMEPAD_AXIS_RIGHTY, stick_dead_get(1), sr);
     return 1;
 }
 
@@ -1077,7 +1039,7 @@ static float trigger_unit(int16_t v) {   // 0..1 past a 5 % dead zone
 // input_direct_mouse_sample then keeps from the game's camera. ZL, ZR, L and R are the merged Switch buttons, so the
 // keys bound to them count. Locked, the game gets the input as it is (freecam.c: the game steers Link by the camera it
 // draws). Off for other updates and with the freecam patch set off. Under lock.
-static void freecam_gate(uint64_t *b, int32_t sl[2], int32_t sr[2]) {
+static void freecam_gate(uint64_t *b, int32_t sl[2], int32_t sr[2], const uint8_t *sampled) {
     static int held, key_held, available = -1, shoulder[2];
     if (available < 0) available = freecam_available();
     uint32_t mask = available ? freecam_pad_mask() : 0, raw = 0;
@@ -1098,7 +1060,11 @@ static void freecam_gate(uint64_t *b, int32_t sl[2], int32_t sr[2]) {
         freecam_cycle();
     }
     int key = available ? freecam_key() : KEY_NONE;
-    int key_down = key != KEY_NONE && ikb_foreground() && ikb_down(key);
+    // Keyboard taps are consumed into sampled[] by this poll, so the physical bit is already up.
+    // Mouse buttons are not buffered, and capture may have cleared them there while held.
+    int key_down = 0;
+    if (key > KEY_NONE && key < KEY_COUNT && ikb_foreground())
+        key_down = (key >= KEY_MOUSE_L && key <= KEY_MOUSE_X2) ? ikb_down(key) : sampled[key];
     if (key_down && !key_held) freecam_cycle();
     key_held = key_down;
     if (available && freecam_state() == FREECAM_MOVE) {
@@ -1134,9 +1100,9 @@ int input_pad_stick_percent(double pct[2]) {
     int ok = 0;
     pct[0] = pct[1] = 0;
     plat_mutex_lock(&lock);
-    if (state == 1 && snap.on) {   // pad_main keeps the snapshot fresh (pad_thread = 0: the last poll took it)
-        pct[0] = input_stick_percent(snap.ax[0], snap.ax[1]);
-        pct[1] = input_stick_percent(snap.ax[2], snap.ax[3]);
+    if (state == 1 && pad_now_on) {   // the gamepad thread keeps the state fresh
+        pct[0] = input_stick_percent(pad_now.axis[SDL_GAMEPAD_AXIS_LEFTX], pad_now.axis[SDL_GAMEPAD_AXIS_LEFTY]);
+        pct[1] = input_stick_percent(pad_now.axis[SDL_GAMEPAD_AXIS_RIGHTX], pad_now.axis[SDL_GAMEPAD_AXIS_RIGHTY]);
         ok = 1;
     }
     plat_mutex_unlock(&lock);
@@ -1146,9 +1112,10 @@ int input_pad_stick_percent(double pct[2]) {
 static uint64_t g_buttons_last;   // the merged buttons of the last poll (input_buttons_last)
 
 static void poll_merged(uint64_t *buttons, int32_t *lx, int32_t *ly, int32_t *rx, int32_t *ry) {
+    int keyboard_items = 0;
     uint64_t b = 0;
     int32_t sl[2] = {0, 0}, sr[2] = {0, 0};
-    pad_refresh();
+    uint8_t down[KEY_COUNT] = {0};   // sampled keys for this poll; freecam_gate reads them after the tap is consumed
     plat_mutex_lock(&lock);
     if (!state) start();
     if (state > 0) {
@@ -1157,7 +1124,6 @@ static void poll_merged(uint64_t *buttons, int32_t *lx, int32_t *ly, int32_t *rx
         int pad_used = b || abs(sl[0]) > PAD_USED || abs(sl[1]) > PAD_USED || abs(sr[0]) > PAD_USED ||
                        abs(sr[1]) > PAD_USED, kbm_used = 0;
         if (ikb_foreground()) {
-            uint8_t down[KEY_COUNT] = {0};
             // Mouse buttons count only while the cursor is captured, and a button already held when the capture began
             // (the click that refocused the window) is ignored until it is released. While a game menu has the pointer
             // (menu_cursor.c) and it is over the window, the left and right buttons are that menu's A and B, and the
@@ -1169,8 +1135,9 @@ static void poll_merged(uint64_t *buttons, int32_t *lx, int32_t *ly, int32_t *rx
             unsigned capture = ikb_capture_generation();
             float pointer_x, pointer_y;
             int menu_pointer = !cap && menu_cursor_pointer() && ikb_pointer(&pointer_x, &pointer_y);
+            int taps = !g_menu && !g_block;
             for (int k = 1; k < KEY_COUNT; k++) {
-                down[k] = ikb_down(k);
+                down[k] = ikb_sample(k, taps);
                 kbm_used |= down[k];
                 if (k < KEY_MOUSE_L || k > KEY_MOUSE_X2) continue;
                 if (cap && capture != capture_seen) mouse_ignore[k] = down[k];
@@ -1208,7 +1175,9 @@ static void poll_merged(uint64_t *buttons, int32_t *lx, int32_t *ly, int32_t *rx
             // The quick save and quick load keys are quicksave's while it is on (quicksave.c): they reach no binding
             // then, and do nothing while the settings menu or a text entry is open
             if (quicksave_on()) quicksave_keys(down, !g_menu && !g_block);
-            if (cap && !g_menu && !g_block) gameplay_tweaks_prepare_keys(down, b);
+            // With the camera and wheel controls off, A/D item selection still works without grabbing the mouse.
+            keyboard_items = !cap && !g_menu && !g_block && mouse_sens_get() == 0 && !gameplay_tweaks_capture_needed();
+            if (keyboard_items || (cap && !g_menu && !g_block)) gameplay_tweaks_prepare_keys(down, b);
             else gameplay_tweaks_reset();
             b |= input_map_buttons(down);
             int32_t k[2];
@@ -1255,16 +1224,19 @@ static void poll_merged(uint64_t *buttons, int32_t *lx, int32_t *ly, int32_t *rx
     script_apply(&script_seen, sl, sr);
     b |= script_seen;
     wheel_route(&b, sl, sr);
-    gameplay_tweaks_apply(__atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED), input_gameplay_active(), &b, &sl[0], &sl[1], &sr[0], &sr[1]);
+    gameplay_tweaks_apply(__atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED), keyboard_items || input_gameplay_active(),
+                          &b, &sl[0], &sl[1], &sr[0], &sr[1]);
     rec_apply(b, sl, sr);
+    // Track L3+R3 before the menu clears the buttons. A hold through menu close is not a new press.
+    static int overlay_held;
+    int overlay = input_overlay_gate(&overlay_held, &b);
     // Minus and Plus held together (gamepad or keys) open or close the menu and never reach the game
     static int combo_held;
     int32_t st[4] = {sl[0], sl[1], sr[0], sr[1]};
     int toggle = input_menu_gate(&combo_held, menu_is_open(), &b, st);
-    static int overlay_held;   // L3+R3 step the performance overlay (F10)
-    int overlay = input_overlay_gate(&overlay_held, &b);
+    if (toggle || g_menu || g_block) overlay = 0;
     sl[0] = st[0], sl[1] = st[1], sr[0] = st[2], sr[1] = st[3];
-    freecam_gate(&b, sl, sr);   // TOTK_FREECAM_PAD steps the free camera, which takes the pad while moving (freecam.c)
+    freecam_gate(&b, sl, sr, down);   // free camera takes the pad while moving; the key reads this poll's sample (freecam.c)
     plat_mutex_unlock(&lock);
     if (toggle) menu_toggle();
     if (overlay) menu_perf_cycle();
@@ -1327,12 +1299,6 @@ static int blocked(volatile int32_t *flag, volatile uint64_t *closed, const char
     return 0;
 }
 
-// The game's own poll (ov_input.c) tells pad_main when it came (poll_note): the cheats and the probes poll too, at
-// other times, and are not counted. With pad_thread = 0 nothing reads the note, so none is made.
-void input_poll_game(void) {
-    if (pad_threaded()) poll_note();
-}
-
 void input_poll(uint64_t *buttons, int32_t *lx, int32_t *ly, int32_t *rx, int32_t *ry) {
     poll_merged(buttons, lx, ly, rx, ry);
     // While quick load drives the game's load menu the pointer leaves it alone and the game gets only its presses
@@ -1353,7 +1319,6 @@ void input_poll_ui(uint64_t *buttons, int32_t *lx, int32_t *ly, int32_t *rx, int
 int input_pad_read(uint64_t *buttons, int32_t *lx, int32_t *ly) {
     uint64_t b = 0;
     int32_t sl[2] = {0, 0}, sr[2] = {0, 0};
-    pad_refresh();
     plat_mutex_lock(&lock);
     if (!state) start();
     if (state > 0) binds_refresh();
@@ -1395,7 +1360,6 @@ int input_capture(int reset, int *id) {
     int fg = ikb_foreground();
     for (int i = 1; i < KEY_COUNT; i++) k[i] = fg && ikb_down(i);
     int esc = fg && ikb_escape();
-    pad_refresh();
     plat_mutex_lock(&lock);
     if (!state) start();
     if (state == 1) pad_physical(p);
@@ -1420,18 +1384,19 @@ int input_rumble_triggers_enabled(void) {
 
 // The rumble worker. input_rumble only stores the newest request (rq) and wakes the worker; the worker sends it to the
 // gamepad. A Bluetooth HID write can block for tens of milliseconds, and the callers are the guest thread that runs
-// SendVibrationValue and every path that takes `lock`, so no SDL rumble call is made on them. Requests that pile up
+// SendVibrationValue and the gamepad thread, so no SDL rumble call is made on them. Requests that pile up
 // while the worker is in a write are dropped except the newest (Savage Wind Recomp, commit a8ad674, does the same for
 // issue #730).
 //
-// The worker takes its own handle on the open gamepad under `sdl_lock` (SDL_OpenGamepad of an open pad's id returns the
-// same object with its reference count raised) and releases it before the write, so a scan_pads close of `pad`
+// The worker takes its own handle on the open gamepad under sdl_lock (SDL_OpenGamepad of an open pad's id returns the
+// same object with its reference count raised) and releases sdl_lock before the write, so a scan_pads close of `pad`
 // meanwhile only drops one reference and the object lives until the worker's SDL_CloseGamepad. SDL itself serialises
-// the write with its other joystick calls (SDL_RumbleJoystick runs under the joystick lock), so pad_main's
+// the write with its other joystick calls (SDL_RumbleJoystick runs under the joystick lock), so the gamepad thread's
 // SDL_UpdateGamepads that lands inside a slow write still waits for it; the thread that sends rumble and the game's
-// poll, which reads the snapshot, do not.
+// poll, which reads pad_now, do not.
 typedef struct { uint16_t low, high; uint32_t ms; int pending; } RumbleReq;
-static PlatMutex rq_lock = PLAT_MUTEX_INIT;   // guards rq, rumble_stop and rumble_thread; taken after `lock` or `sdl_lock`, never before them
+static PlatMutex rq_lock = PLAT_MUTEX_INIT;   // guards rq, rumble_stop and rumble_thread; taken after `lock` or sdl_lock,
+                                              // never before them
 static PlatCond rq_cond = PLAT_COND_INIT;
 static RumbleReq rq;
 static int rumble_stop;
@@ -1441,7 +1406,7 @@ static void rumble_write(uint16_t low, uint16_t high, uint32_t ms) {
     SDL_Gamepad *g = NULL;
     int triggers = input_rumble_triggers_enabled();
     plat_mutex_lock(&sdl_lock);
-    if (pad && pad_rumble) g = SDL_OpenGamepad(SDL_GetGamepadID(pad));   // a pad is open only after start()
+    if (state == 1 && pad && pad_rumble) g = SDL_OpenGamepad(SDL_GetGamepadID(pad));
     plat_mutex_unlock(&sdl_lock);
     if (!g) return;
     SDL_RumbleGamepad(g, low, high, ms);
@@ -1476,7 +1441,7 @@ static void rumble_exit(void) {
 }
 
 // Drops the request that has not been sent yet (the gamepad it was for went away). A request in flight holds its own
-// handle and ends by itself. Under sdl_lock, or in start().
+// handle and ends by itself. Under lock.
 static void rumble_cancel(void) {
     plat_mutex_lock(&rq_lock);
     rq.pending = 0;
@@ -1556,12 +1521,16 @@ static void pad_bias_select(SDL_Gamepad *src) {
     char id[128];
     pad_identity(src, id, sizeof id);
     motion_bias_reset(motion_global());
-    calib_name_set("");
     const char *saved = cfg_get("TOTK_GYRO_BIAS_PAD");
-    if (saved && !strcmp(saved, id)) {
+    int load = saved && !strcmp(saved, id);
+    const char *name = load ? SDL_GetGamepadName(src) : NULL;
+    plat_mutex_lock(&lock);
+    calib_pad_name[0] = 0;
+    if (load) copy_name(calib_pad_name, sizeof calib_pad_name, name);
+    plat_mutex_unlock(&lock);
+    if (load) {
         motion_bias_load(motion_global());
-        calib_name_set(SDL_GetGamepadName(src));
-        rt_log("input: gyro bias loaded from totk.ini for %s", SDL_GetGamepadName(src));
+        rt_log("input: gyro bias loaded from totk.ini for %s", name);
     }
 }
 
@@ -1643,58 +1612,32 @@ int input_motion_enabled(void) {
     return on;
 }
 
-// The gamepad thread. Every PAD_PERIOD_NS (250 Hz, the report rate of the usual controllers) it updates SDL's
-// gamepads (reports read, hot plug, rumble expiry), opens one when needed, publishes the open one's inputs as the
-// snapshot and, once the game or the menu asked for motion (motion_on), feeds the newest gyro and accelerometer sample
-// into the fusion. Without a gamepad with sensors, or with motion off (TOTK_MOTION=0, live), nothing is fed and the
-// six-axis sensor reads at rest.
-//
-// Why one thread and a snapshot: an SDL gamepad call can take milliseconds. SDL makes them all under its joystick
-// lock, and a driver's update can do slow I/O under it: the Steam Deck's (SDL, SDL_hidapi_steamdeck.c,
-// HIDAPI_DriverSteamDeck_UpdateDevice) sends three feature reports, USB control transfers of a millisecond or more
-// each, on every 200th update, to keep the controller's mouse emulation off. While the game's poll, the sensor thread
-// and SDL's event pump (1000 Hz with a gamepad open) all updated the gamepads, that was about six times a second, and
-// the game's poll, on a job worker the frame waits for, took 2-7 ms several times a second (measured with the first
-// version of this thread). Now this thread alone waits for SDL, and the reports go out about twice a second.
-//
-// A snapshot taken every period would be up to a period old at the game's poll. The game polls at a steady pattern
-// (poll_note), so one more update is aimed PAD_LEAD_NS before the next poll: the game then gets inputs about as
-// fresh as its own SDL update gave it. The aimed update comes between two periodic ones and does not move them. It
-// takes no sensor sample: the sensors keep the 4 ms of the periodic updates, which the gyro calibration counts on
-// (motion_fusion.c CALIB_SETTLE, CALIB_SAMPLES).
-#define PAD_PERIOD_NS 4000000ull
-#define PAD_LEAD_NS 700000ull
-#define PAD_GAP_MIN_NS 2000000ull    // a time between polls the aimed update trusts: 2 to 50 ms
-#define PAD_GAP_MAX_NS 50000000ull
-
+// The gamepad thread: starts SDL, then every PAD_POLL_NS reads the gamepad (scanning for one, opening and closing
+// controllers, SDL's device detection) and publishes it in pad_now, and every second pass (250 Hz) feeds the newest gyro
+// and accelerometer sample into the fusion. Without a gamepad with sensors, or with motion off (TOTK_MOTION=0, live),
+// nothing is fed and the six-axis sensor reads at rest. The game reads pad_now when it polls, so its input is at most
+// one pass old.
+#define PAD_POLL_NS 2000000ull
 static void pad_main(void *arg) {
     (void)arg;
-    int all = pad_threaded();   // 0: the motion sensors only, the poll does the rest (pad_refresh)
-    uint64_t next = plat_now_ns() + PAD_PERIOD_NS;   // the next periodic update
-    for (;;) {
-        uint64_t now = plat_now_ns(), until = next;
-        uint64_t at = __atomic_load_n(&poll_at, __ATOMIC_RELAXED), gap = __atomic_load_n(&poll_gap, __ATOMIC_RELAXED);
-        int aimed = 0;   // this update is the one before the poll, between two periodic ones: no sensor sample
-        if (all && at && gap >= PAD_GAP_MIN_NS && gap <= PAD_GAP_MAX_NS) {
-            uint64_t aim = at + gap - PAD_LEAD_NS;   // just before the next poll, if the frame time holds
-            if (aim > now && aim < until) until = aim, aimed = 1;
-        }
-        if (until > now) plat_wait_ns(until - now);
-        if (!aimed) next = plat_now_ns() + PAD_PERIOD_NS;
+    plat_mutex_lock(&sdl_lock);
+    int ok = sdl_start();
+    plat_mutex_lock(&lock);
+    state = ok ? 1 : 2;
+    plat_mutex_unlock(&lock);
+    plat_mutex_unlock(&sdl_lock);
+    if (!ok) return;
+    int motion = 0;
+    for (unsigned n = 0;; n++) {
+        PadState s = {0};
         float a[3], g[3];
         int have = 0, deck = 0;
-        PadSnap s;
         plat_mutex_lock(&sdl_lock);
-        if (all && (!pad || !SDL_GamepadConnected(pad) || pad_hidden) && plat_now_ms() >= next_scan) {
-            next_scan = plat_now_ms() + RESCAN_MS;
-            scan_pads();
-        }
-        // The Steam Deck's own controller behind Steam Input's virtual gamepad: its motion comes from the hidraw node
-        // (deck_imu_poll). Checked on the periodic updates only, as the aimed one takes no sensor sample.
-        static int was_deck;
-        if (!aimed) {
+        int on = pad_sample(&s);
+        if (motion && !(n & 1)) {
             const char *why = "";
             deck = deck_imu_candidate(&why);
+            static int was_deck;
             if (deck && !was_deck)
                 rt_log("input: Steam Input's virtual gamepad hides the Steam Deck's own controller (28de): reading its "
                        "gyroscope and accelerometer from its hidraw node instead of SDL's gamepad sensor API");
@@ -1702,74 +1645,69 @@ static void pad_main(void *arg) {
             was_deck = deck;
             if (!deck && deck_imu.fd >= 0) deck_imu_close(&deck_imu);
         }
-        SDL_Gamepad *src = !aimed && !deck && __atomic_load_n(&motion_on, __ATOMIC_ACQUIRE) ? motion_source() : NULL;
-        if (all || src) SDL_UpdateGamepads();
-        if (all) pad_sample(&s);
-        if (src)
-            have = sensors_ready(src) && SDL_GetGamepadSensorData(src, SDL_SENSOR_ACCEL, a, 3) &&
+        if (motion && !(n & 1) && !deck) {
+            SDL_Gamepad *src = motion_source();
+            have = src && sensors_ready(src) && SDL_GetGamepadSensorData(src, SDL_SENSOR_ACCEL, a, 3) &&
                    SDL_GetGamepadSensorData(src, SDL_SENSOR_GYRO, g, 3);
+        }
         plat_mutex_unlock(&sdl_lock);
-        if (all) {
-            plat_mutex_lock(&lock);
-            snap = s;
-            plat_mutex_unlock(&lock);
+        plat_mutex_lock(&lock);
+        pad_now = s;
+        pad_now_on = on;
+        motion = motion_want;
+        plat_mutex_unlock(&lock);
+        if (deck && input_motion_enabled()) deck_imu_poll(&deck_imu, kern_now_ns(), deck_imu_sample, NULL);
+        else if (have && input_motion_enabled()) {
+            double acc[3], gyro[3];
+            input_motion_axes(a, g, acc, gyro);
+            motion_feed(motion_global(), acc, gyro, kern_now_ns());
         }
-        if (!input_motion_enabled()) continue;
-        if (deck) {
-            deck_imu_poll(&deck_imu, kern_now_ns(), deck_imu_sample, NULL);
-            continue;
-        }
-        if (!have) continue;
-        double acc[3], gyro[3];
-        input_motion_axes(a, g, acc, gyro);
-        motion_feed(motion_global(), acc, gyro, kern_now_ns());
+        plat_wait_ns(PAD_POLL_NS);
     }
 }
 
-// State 1: the gamepad thread, once. In start(); with pad_thread = 0 when the motion sensors are first asked for.
-static void pad_thread_start(void) {
-    static volatile int32_t started;
-    if (plat_xchg32(&started, 1)) return;
-    if (!plat_thread_spawn(pad_main, NULL, "pad", 0)) rt_fatal("input: cannot start the gamepad thread");
+// Under lock: the sensors are read from now on (the gamepad thread starts with the first poll).
+static void motion_request(void) {
+    if (!state) start();
+    if (motion_want) return;
+    motion_want = 1;
+    if (!input_motion_enabled()) rt_log("input: motion off (TOTK_MOTION=0); it can be turned on while the game runs");
 }
 
-// The game started the six-axis sensor: pad_main reads the motion sensors from now on.
 void input_motion_start(void) {
-    static int said;
     plat_mutex_lock(&lock);
-    if (!state) start();
-    if (!said && !input_motion_enabled()) rt_log("input: motion off (TOTK_MOTION=0); it can be turned on while the game runs");
-    said = 1;
-    if (state == 1) __atomic_store_n(&motion_on, 1, __ATOMIC_RELEASE), pad_thread_start();
+    motion_request();
     plat_mutex_unlock(&lock);
 }
 
+// From the menu: takes sdl_lock (the menu may wait for an SDL call in progress, the game does not).
 void input_motion_calibrate(void) {
-    plat_mutex_lock(&sdl_lock);
     plat_mutex_lock(&lock);
-    if (!state) start();
-    int sdl_on = state == 1;
+    // The menu can run before the game starts the six-axis sensor (the title screen): the sensors start here then.
+    if (input_gyro_calibration_enabled() && input_motion_enabled()) motion_request();
+    int want = motion_want;
     plat_mutex_unlock(&lock);
-    // The menu can run before the game starts the six-axis sensor (the title screen): the sensors are read from here on.
-    if (sdl_on && input_gyro_calibration_enabled() && input_motion_enabled())
-        __atomic_store_n(&motion_on, 1, __ATOMIC_RELEASE), pad_thread_start();
-    int on = __atomic_load_n(&motion_on, __ATOMIC_ACQUIRE);
+    plat_mutex_lock(&sdl_lock);
     const char *why = NULL;
-    SDL_Gamepad *src = on ? motion_source() : NULL;
+    SDL_Gamepad *src = want && state == 1 ? motion_source() : NULL;
     if (!input_gyro_calibration_enabled()) why = "gyro_calibration is off";
     else if (!input_motion_enabled()) why = "motion is off (TOTK_MOTION=0)";
-    else if (!on) why = "no SDL gamepad support";
+    else if (state == 3) why = "the gamepad support is still starting";
+    else if (state != 1) why = "no SDL gamepad support";
     else if (!src) why = "no gamepad";
-    // sensors_ready here, not at pad_main's next look at a new pad: that look selects the pad's bias and would cancel
-    // the attempt that starts below.
+    // sensors_ready here, not at the gamepad thread's next look at a new pad: that look selects the pad's bias and
+    // would cancel the attempt that starts below.
     else if (!sensors_ready(src)) why = "the gamepad has no gyro and accelerometer";
     if (why) rt_log("input: calibrate gyro ignored: %s", why);
     else {
-        char id[128];
+        char id[128], name[128];
         pad_identity(src, id, sizeof id);
-        calib_name_set(SDL_GetGamepadName(src));
+        copy_name(name, sizeof name, SDL_GetGamepadName(src));
+        plat_mutex_lock(&lock);
+        memcpy(calib_pad_name, name, sizeof calib_pad_name);
+        plat_mutex_unlock(&lock);
         motion_calibrate_start(motion_global(), id, kern_now_ns());
-        rt_log("input: gyro calibration started on %s", SDL_GetGamepadName(src));
+        rt_log("input: gyro calibration started on %s", name);
     }
     plat_mutex_unlock(&sdl_lock);
 }
@@ -1777,12 +1715,9 @@ void input_motion_calibrate(void) {
 int input_gyro_calibration_enabled(void) { return motion_calibration_enabled(); }
 
 int input_motion_calib_state(char *pad, size_t cap) {
-    int st = __atomic_load_n(&motion_on, __ATOMIC_ACQUIRE) ? motion_calib_poll(motion_global(), kern_now_ns())
-                                                            : MOTION_CALIB_NONE;
-    if (pad && cap) {
-        plat_mutex_lock(&calib_lock);
-        snprintf(pad, cap, "%s", calib_pad_name);
-        plat_mutex_unlock(&calib_lock);
-    }
+    plat_mutex_lock(&lock);
+    int st = motion_want && state == 1 ? motion_calib_poll(motion_global(), kern_now_ns()) : MOTION_CALIB_NONE;
+    if (pad && cap) snprintf(pad, cap, "%s", calib_pad_name);
+    plat_mutex_unlock(&lock);
     return st;
 }
