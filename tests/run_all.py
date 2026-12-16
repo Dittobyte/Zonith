@@ -47,7 +47,7 @@ def interp(venv):
 
 # name: (venv, needs, args, why the need is there)
 #   venv: .venv | .venv-py314 | system (the standalone base interpreter)
-#   needs: None | needs joined by '+' (exefs | exe | romfs | embed | gui | cc | ninja)
+#   needs: None | needs joined by '+' (exefs | exe | romfs | embed | gui | cc | clang | linux-user | ninja)
 #   name: the script below tests/, without .py (diff/simd is tests/diff/simd.py)
 TESTS = {
     # ---- no game files, no build ----
@@ -66,6 +66,7 @@ TESTS = {
     'worktree_test':            ('.venv', None, [], ''),
     'run_game_test':            ('.venv', None, [], ''),
     'input_binding_roundtrip_test': ('.venv', 'cc', ['--cc', '<cc>', '--out', '<out>'], 'checks the production binding reader and Controls writer'),
+    'save_recovery_test':       ('system', 'clang+linux-user', [], 'checks save recovery after a partial deletion'),
     'installer_test':           ('.venv-py314', None, [], ''),
     'ncz_test':                 ('.venv-py314', None, [], ''),
     'zstd_ranges_check': ('.venv', 'cc', ['--cc', '<cc>'], 'checks host decoding against protected synthetic memory'),
@@ -212,6 +213,11 @@ def resolve(needs):
             p = find_cc()
             if p is None: missing.append('no clang (MSYS2 UCRT64 on Windows)')
             else: vals['<cc>'] = str(p)
+        elif need == 'clang':
+            if not shutil.which('clang'): missing.append('no clang on PATH')
+        elif need == 'linux-user':
+            if sys.platform != 'linux' or os.geteuid() == 0:
+                missing.append('needs an unprivileged Linux user for directory permissions')
         elif need == 'vkheaders':
             if '<cc>' not in vals: continue
             probe = subprocess.run([vals['<cc>'], '-E', '-x', 'c', '-'], capture_output=True,
