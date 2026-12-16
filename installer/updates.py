@@ -12,7 +12,7 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
-REPO = 'valentderah/totk-pc-recomp'
+REPO = 'Dittobyte/Zonith'   # Zonith's own releases: upstream's numbers and builds are not ours
 WIN = os.name == 'nt'
 
 
