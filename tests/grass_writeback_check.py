@@ -44,7 +44,7 @@ typedef struct {
     struct { uint64_t size; } L;
 } tex_t;
 typedef struct {
-    struct { uint64_t addr; } pub;
+    struct { uint64_t addr; uint32_t cgen; } pub;   // cgen: Zonith's cube twins (vk_texture_storage_bound_locked)
     tex_t t;
     uint64_t run_frame, gpu_fence, wr_fence, wb_last, gpu_seq;
     uint32_t gpu_gen;
@@ -92,6 +92,10 @@ static void write_back_n(Tex **hit, int n) {
     map.wb_last = map.gpu_fence;
     map.gpu_dirty = 0;
 }
+// Zonith's per-fence write-back snapshots (vk_texture.c snap_apply), off in this check: none pending.
+static uint64_t wbs_later, wbs_cpu_drop;
+static int snap_apply(uint64_t fence) { (void)fence; return 0; }
+static void wbs_tick(void) { (void)wbs_later; (void)wbs_cpu_drop; }
 PRODUCTION
 
 static void render(unsigned frame) {
@@ -256,7 +260,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--cc", default=shutil.which("clang") or r"C:\msys64\ucrt64\bin\clang.exe")
     args = parser.parse_args()
-    source = (ROOT / "runtime/vk_texture.c").read_text()
+    source = (ROOT / "runtime/vk_texture.c").read_text(encoding="utf-8")
 
     def section(start, end):
         i = source.index(start)
@@ -271,7 +275,7 @@ def main():
         section("#define ONEOFF_N ", "// The image is the newest"),
         section("static void write_previous_grass(", "// -----"),
     ])
-    resolution = (ROOT / "runtime/resolution.c").read_text()
+    resolution = (ROOT / "runtime/resolution.c").read_text(encoding="utf-8")
     resolution = resolution[resolution.index("uint32_t res_grass_cut_px("):resolution.index("void res_init(")]
     (ROOT / "build").mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="grass-writeback-", dir=ROOT / "build") as directory:
