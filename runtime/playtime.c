@@ -245,6 +245,7 @@ int probe_playtime(void) {
         "total_seconds twelve\n", "total_seconds 42\nextra", "total_seconds -18446744073709551615\n",
     };
     for (size_t i = 0; i < sizeof damaged / sizeof *damaged; i++) {
+        plat_file_delete(bad);   // the previous damaged file's backup
         CHECK(plat_file_write_atomic(file, damaged[i], strlen(damaged[i])), "write the damaged probe file");
         CHECK(!playtime_preview(file, &s) && file_is(file, damaged[i]) && !plat_file_exists(bad),
               "previewing a damaged counter leaves it alone");
