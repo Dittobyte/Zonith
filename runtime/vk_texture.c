@@ -3289,7 +3289,7 @@ static int snap_apply(uint64_t fence) {
             wbs_skip_cpu++;
         } else {
             vmaInvalidateAllocation(vk_ctx()->vma, s->alloc, 0, VK_WHOLE_SIZE);
-            if (storage_texels(&e->t, &s->g, &s->r, s->map, 1)) wbs_applied++, wbs_over_cpu += (uint64_t)cpu;
+            if (storage_texels(&e->t, &s->g, &s->r, s->map, 1, 0)) wbs_applied++, wbs_over_cpu += (uint64_t)cpu;
             perf_count(PERF_CNT_WB);
         }
         if (s->fence >= e->gpu_fence) e->gpu_dirty = 0;   // no newer render recorded: the storage is current
