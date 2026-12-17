@@ -258,7 +258,9 @@ def extract_sources():
         busy_start = p_files.index('// Restart Manager (rstrtmgr.dll')
         busy_end = p_files.index('int plat_fs_space(', busy_start)
         p_files = p_files[:busy_start] + 'void plat_fs_busy_reason(const char *d, char *o, size_t c){(void)d;if(c)*o=0;}\n' + p_files[busy_end:]
-        plat_slice = widen + '\n' + p_files
+        # The per-thread overlapped events live in win32.c's thread section, outside the slice.
+        events = 'static __thread HANDLE read_event, write_event;\n'
+        plat_slice = events + widen + '\n' + p_files
     else:
         l_src = (ROOT / 'runtime/platform/linux.c').read_text(encoding='utf-8')
         plat_slice = between(l_src, 'static int fd_of(PlatFile *f)', 'int plat_temp_dir(char *out')

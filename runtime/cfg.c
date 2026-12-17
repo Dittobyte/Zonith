@@ -40,6 +40,7 @@ static const char *const known[] = {
     "ABILITY_GUARD",
     "AB_ORDER",
     "ADDR_REPORT",
+    "AI_TURN_FIX",
     "AMD_PRESET",
     "AMIIBO_DIR",
     "ANISO",
@@ -50,6 +51,7 @@ static const char *const known[] = {
     "ASPECT_PATCH",
     "ASSUME_FOCUS",
     "ASTC",
+    "ASTC_BAND",
     "ASTC_BC",
     "ASTC_TIME",
     "ASYNC_PREEMPT",
@@ -133,6 +135,7 @@ static const char *const known[] = {
     "DLSS_REACTIVE",
     "DRAWCUT",
     "DRAWPLAN_CHECK",
+    "DRAW_DISTANCE",
     "DRAW_MEMO",
     "DUMP",
     "DUMP_BUF",
@@ -146,6 +149,7 @@ static const char *const known[] = {
     "DYN_DELTA",
     "EARLY_READ",
     "EXEFS",
+    "EXIT_BUTTONS",
     "FB_IMGBAR",
     "FB_KEEP",
     "FB_TERRAIN",
@@ -183,6 +187,7 @@ static const char *const known[] = {
     "FREEZE_IDLE",
     "FREEZE_SHADOW",
     "FREE_CORES",
+    "FSR3_CHAR_MASK",
     "FSR3_DEBUG",
     "FSR3_VIEW",
     "FSR4_DEBUG",
@@ -260,6 +265,7 @@ static const char *const known[] = {
     "MENU_TEST_SET",
     "MINIMAL_LAYOUT",
     "MIRROR_GAP",
+    "MIRROR_LAZY",
     "MODS_DIR",
     "MODS_DISABLED",
     "MODS_NO_CODE",
@@ -286,6 +292,7 @@ static const char *const known[] = {
     "MVOBJ_TIMES",
     "MVPREV_CHECK",
     "MVPREV_GROW",
+    "MVPREV_RELAX",
     "MVPREV_SKIP",
     "MVPREV_TRUST",
     "MV_CHECK",
@@ -297,7 +304,6 @@ static const char *const known[] = {
     "OUTPUT_RES",
     "PAD_BACKGROUND",
     "PAD_LAYOUT",
-    "PAD_THREAD",
     "PASS_CRUMBS",
     "PASS_TIMES",
     "PATCH_OUTPUT",
@@ -321,6 +327,7 @@ static const char *const known[] = {
     "PLUGIN_TRACE",
     "POINTER_IMAGE",
     "POOL_FINI_MARKER",
+    "PRESENT_READY",
     "PREWARM_XLATE",
     "PROBE_MOVIE",
     "PROBE_MOVIE_BENCH",
@@ -338,6 +345,7 @@ static const char *const known[] = {
     "QUICKLOAD_KEY",
     "QUICKSAVE",
     "QUICKSAVE_KEY",
+    "QUICKSAVE_POLL",
     "RDOC",
     "RDOC_DIR",
     "RDOC_DLL",
@@ -395,6 +403,8 @@ static const char *const known[] = {
     "SHOTS_FULL",
     "SHUTTER_FIX",
     "SKIP_CS",
+    "SKIP_FS",
+    "SKIP_VS",
     "SPEED_PROBE",
     "SPIN",
     "SPIN_HANDOFF_US",
@@ -411,12 +421,14 @@ static const char *const known[] = {
     "TEST_OOM",
     "TEST_PAD",
     "TEST_PAD_RUMBLE_MS",
+    "TEST_PAD_STALL",
     "TEST_PREPARE_SHADERS",
     "TEXCHK_PUSH",
     "TEX_ALIAS",
     "TEX_BLOCK_MIB",
     "TEX_HEAP_EXTRA_MB",
     "TEX_MEMO",
+    "TEX_RAW",
     "TEX_REG_DEFER",
     "TEX_RELEASED_MIB",
     "TEX_VRAM_PRESSURE",
@@ -457,7 +469,9 @@ static const char *const known[] = {
     "WB_EAGER",
     "WB_EAGER_ALL",
     "WB_EXACT",
+    "WB_FAST",
     "WB_FENCE_LIMIT",
+    "WB_GRASS_LAG",
     "WB_INVALIDATE",
     "WB_MERGE",
     "WB_SNAPSHOT",
@@ -482,6 +496,7 @@ static const struct { const char *key, *section; } sections[] = {
     {"FRAME_GEN", "frame rate"},
     {"REALTIME", "frame rate"},
     {"CLOTH_REALTIME", "frame rate"},
+    {"AI_TURN_FIX", "frame rate"},
     {"HIGHFPS_FIX", "frame rate"},
     {"CLIMB_FIX", "frame rate"},
     {"AUDIO_DRAIN_FIX", "frame rate"},
@@ -500,6 +515,7 @@ static const struct { const char *key, *section; } sections[] = {
     {"UPSCALER", "display"},
     {"HUD_WIDTH", "display"},
     {"SHARPNESS", "display"},
+    {"DRAW_DISTANCE", "display"},
     {"DYNAMIC_RES", "display"},
     {"ASPECT", "display"},
     {"MOVIE_ASPECT", "display"},
@@ -521,6 +537,7 @@ static const struct { const char *key, *section; } sections[] = {
     {"SCENE_UPSCALER", "display"},
     {"DLAA", "display"},
     {"DLSS", "display"},
+    {"FSR3_CHAR_MASK", "display"},
     {"FSR_SHARPNESS", "display"},
     {"DLSS_PRESET", "display"},
     {"DLSS_CHAR_MASK", "display"},
@@ -568,7 +585,6 @@ static const struct { const char *key, *section; } sections[] = {
     {"GYRO_BIAS_PAD", "input"},
     {"PAD_BACKGROUND", "input"},
     {"PAD_LAYOUT", "input"},
-    {"PAD_THREAD", "input"},
     {"PROMPTS", "input"},
     {"STICK_DEADZONE", "input"},
     {"LSTICK_DEADZONE", "input"},
@@ -581,6 +597,7 @@ static const struct { const char *key, *section; } sections[] = {
     {"QUICKSAVE", "input"},
     {"QUICKSAVE_KEY", "input"},
     {"QUICKLOAD_KEY", "input"},
+    {"EXIT_BUTTONS", "input"},
     {"MOUSE_MODE", "input"},
     {"MOUSE_SENS", "input"},
     {"MOUSE_AIM_SCALE", "input"},
@@ -645,12 +662,15 @@ static const struct { const char *key, *section; } sections[] = {
     {"GPL", "performance"},
     {"ASTC", "performance"},
     {"MEMORY", "performance"},
+    {"MIRROR_LAZY", "performance"},
     {"TEX_ALIAS", "performance"},
     {"TEX_VRAM_PRESSURE", "performance"},
     {"TEX_RELEASED_MIB", "performance"},
+    {"TEX_RAW", "performance"},
     {"TEX_BLOCK_MIB", "performance"},
     {"VMA_BLOCK_MIB", "performance"},
     {"ASTC_BC", "performance"},
+    {"ASTC_BAND", "performance"},
     {"LOD_GUARD", "performance"},
     {"FIX_C0", "performance"},
     {"FIX_ZERO", "performance"},
@@ -697,6 +717,8 @@ static const struct { const char *key, *section; } sections[] = {
     {"SESSION_SPIKE_MS", "diagnostics"},
     {"WB_SNAPSHOT", "diagnostics"},
     {"WB_INVALIDATE", "diagnostics"},
+    {"WB_FAST", "diagnostics"},
+    {"WB_GRASS_LAG", "diagnostics"},
     {"MV_SURVEY", "diagnostics"},
     {"PLUGIN_TRACE", "diagnostics"},
     {"GAMEPLAY_TWEAKS_ENABLED", "gameplay tweaks"},
@@ -729,12 +751,14 @@ static const CfgMeta metas[] = {
     {"OUTPUT_RES", "1920x1080", NULL, RESTART},
     {"RENDER_SCALE", "game", "game|50|59|67|75|77|100|125|150|200", RESTART},
     {"HUD_WIDTH", "full", "full|21:9|16:9", RESTART},
+    {"DRAW_DISTANCE", "off", "off|subtle|balanced|extended", RESTART},
     {"DYNAMIC_RES", "1", "0|1", LIVE},   // resolution.c res_dynres_live
     {"UPSCALER", "fsr", "fsr|bilinear", LIVE},
     {"SHARPNESS", "80", "0..100", LIVE},
     {"SCENE_UPSCALER", "off", "off|dlss|fsr3|fsr4", RESTART},
     {"DLAA", "0", "0|1", RESTART},
     {"DLSS", "dlaa", "dlaa|quality|balanced|performance|ultra_performance", LIVE},
+    {"FSR3_CHAR_MASK", "0", "0..100", LIVE},
     {"FSR_SHARPNESS", "80", "0..100", LIVE},   // vk_dlaa.c fsr_evaluate
     {"DLSS_PRESET", "default", "default|k|j", LIVE},
     {"DLSS_FIXED_EXPOSURE", "0", "0|1", LIVE},
@@ -768,7 +792,7 @@ static const CfgMeta metas[] = {
     {"CONTACT_SHADOWS", "0", "0..100", RESTART},
     {"PCSS", "0", "0..200", RESTART},
     // Game
-    {"FPS_LIMIT", "60", "30|40|45|60|90|120|144|display", LIVE},
+    {"FPS_LIMIT", "60", "30|40|45|60|72|80|90|120|144|display", LIVE},
     {"FPS60", "1", "0|1", LIVE},
     {"FRAME_QUEUE", "0", "0|1", LIVE},
     {"FRAME_GEN", "off", "off|fsr3", LIVE},   // the generator; vk_fg.cpp vk_fg_engine maps it
@@ -778,6 +802,7 @@ static const CfgMeta metas[] = {
     {"INTERVAL_HOLD", "1", "0|1", RESTART},
     {"MODS_REBUILD", "auto", "auto|off", RESTART},
     {"MODS_WITHOUT_CODE", "0", "0|1", RESTART},   // 1: a mod is used without the code module it cannot run (mods.c)
+    {"AI_TURN_FIX", "1", "0|1", RESTART},   // romfs.c: 1.2.1 Colgera turn rate
     {"HIGHFPS_FIX", "1", "0|1", RESTART},
     {"CLIMB_FIX", "1", "0|1", RESTART},
     {"AUDIO_DRAIN_FIX", "1", "0|1", RESTART},
@@ -808,7 +833,6 @@ static const CfgMeta metas[] = {
     {"RUMBLE_TRIGGERS", "0", "0|1", LIVE},
     {"PAD_LAYOUT", "auto", "auto|nintendo|xbox", LIVE},
     {"PAD_BACKGROUND", "auto", "auto|0|1", RESTART},   // input.c start: SDL's background joystick events (#971, #1462)
-    {"PAD_THREAD", "", "0|1", RESTART},   // input.c pad_threaded: 1 in the Linux build, 0 in the Windows build
     {"PROMPTS", "nintendo", "nintendo|xbox|playstation|pc", RESTART},
     {"STICK_DEADZONE", "8", "0..50", LIVE},
     {"STICK_SENS", "1", "0.1..3", RESTART},
@@ -825,6 +849,7 @@ static const CfgMeta metas[] = {
     // Half-Life's keys; a key name or none
     {"QUICKSAVE_KEY", "f6", NULL, LIVE},
     {"QUICKLOAD_KEY", "f7", NULL, LIVE},
+    {"EXIT_BUTTONS", "0", "0|1", RESTART},   // exit_buttons.c: Exit to Desktop on the System tab (patch set, 1.4.3)
     {"WALK_KEY", "none", NULL, LIVE},
     {"WALK_SCALE", "0.51", "0.2..0.9", LIVE},
     // freecam.c: the patch set of its hook (off: the game's camera code as shipped), then the combo and key that step it
@@ -850,7 +875,7 @@ static const CfgMeta metas[] = {
     // paths. A rebuild of the atlas reads it, so a change shows on the next window size or language switch.
     {"MENU_FONT_FONTCONFIG", "1", "0|1", LIVE},
     {"AMIIBO_DIR", "", NULL, LIVE},
-    // Discord Rich Presence (discord_rpc.c): off by default, the Menu tab of the settings menu switches it.
+    // Discord Rich Presence (discord_rpc.c): off by default, the Game tab of the settings menu switches it.
     {"DISCORD_RPC", "0", "0|1", LIVE},
     {"DISCORD_APP_ID", "1567232599846293504", NULL, LIVE},
     {"DISCORD_IMAGE", "totk_512x512", NULL, LIVE},
@@ -897,12 +922,16 @@ static const CfgMeta metas[] = {
     // textures and memory
     {"ASTC", "auto", "auto|gpu|native|cpu", RESTART},
     {"MEMORY", "auto", "auto|import|mirror|verify", RESTART},
+    // vk_memory.c lazy granules: 1 copies only the 64 KiB granules of a mirror the replay uses; count and poison test it
+    {"MIRROR_LAZY", "0", "0|1|count|poison", RESTART},
     {"TEX_ALIAS", "1", "0|1", RESTART},
     {"TEX_VRAM_PRESSURE", "90", "0..100", RESTART},
     {"TEX_RELEASED_MIB", "256", "0..65536", RESTART},
+    {"TEX_RAW", "1", "0|1", RESTART},
     {"TEX_BLOCK_MIB", "64", "0..1024", RESTART},
     {"VMA_BLOCK_MIB", "64", "0..1024", RESTART},
     {"ASTC_BC", "", "0|1", RESTART},
+    {"ASTC_BAND", "1", "0|1", RESTART},
     {"ZSTD_NATIVE", "1", "0|1", RESTART},
     {"ZSTD_CHECK", "0", "0|1", RESTART},
     // crash guards: code patch sets (recomp/patches-v*.txt) over game reads that crash on stale data
@@ -953,8 +982,10 @@ static const CfgMeta metas[] = {
     {"WB_EXACT", "1", "0|1", RESTART},
     {"WB_SNAPSHOT", "1", "0|1|2", RESTART},
     {"WB_INVALIDATE", "1", "0|1", RESTART},
+    {"WB_FAST", "1", "0|1", RESTART},
+    {"WB_GRASS_LAG", "1", "0|1", RESTART},   // vk_texture.c: previous grass cut map; 0 keeps only the newest copy
     {"WB_EAGER", "1", "0|1|check", RESTART},   // vk_texture.c: part of sync_ahead; 0 and check for comparing
-    {"PASS_CRUMBS", "", "0|1", RESTART},   // vk_crumbs.c pass marks; unset: VK_AMD_buffer_marker only
+    {"PASS_CRUMBS", "", "0|1", RESTART},   // vk_crumbs.c pass marks; unset: AMD GPUs only
     {"ADDR_REPORT", "0", "0|1", RESTART},   // vk_device.c GPU address map for device faults
     {"PLUGIN_TRACE", "0", "0|1", RESTART},   // plugin_init.c: the first call of each mod plugin hook entry
     {"INPUT_RECORD", "", NULL, RESTART},
@@ -1019,6 +1050,16 @@ static void migrate(void) {
            prompts ? prompts->value : "xbox");
 }
 
+// The setup accepts CR, LF and CRLF. Use the same boundaries when reading settings and editing the file.
+static size_t line_size(const char *s, size_t n, size_t *body) {
+    size_t i = 0;
+    while (i < n && s[i] != '\r' && s[i] != '\n') i++;
+    *body = i;
+    if (i < n && s[i] == '\r') i++;
+    if (i < n && s[i] == '\n') i++;
+    return i;
+}
+
 int cfg_load(const char *path) {
     clear();
     uint64_t size = 0;
@@ -1026,9 +1067,10 @@ int cfg_load(const char *path) {
     if (!data) return 0;
     char *p = (char *)data;
     if (size >= 3 && !memcmp(p, "\xEF\xBB\xBF", 3)) p += 3;   // editors add a BOM
-    for (int line = 1; *p; line++) {
-        char *eol = strchr(p, '\n');
-        if (eol) *eol = 0;
+    const char *end = (char *)data + size;
+    for (int line = 1; p < end && *p; line++) {
+        size_t body, span = line_size(p, (size_t)(end - p), &body);
+        p[body] = 0;
         char *s = trim(p);
         char *eq = strchr(s, '=');
         if (*s && *s != '#' && *s != ';' && *s != '[') {
@@ -1038,8 +1080,7 @@ int cfg_load(const char *path) {
                 add(trim(s), trim(eq + 1), line);
             }
         }
-        if (!eol) break;
-        p = eol + 1;
+        p += span;
     }
     free(data);
     migrate();
@@ -1412,6 +1453,27 @@ const char *cfg_value(const char *name) {
     return m->def;
 }
 
+// Check both components before narrowing. Scanning straight into a 32-bit integer can turn a huge
+// dimension into a valid preset, and accepting a prefix lets the menu and the renderer disagree.
+static int parse_display_size(const char *text, int window, unsigned out[2]) {
+    char *end;
+    long w = strtol(text, &end, 10);
+    if (end == text || *end != 'x' || w < (window ? 640 : 1280) || w > 7680) return 0;
+    const char *height = end + 1;
+    long h = strtol(height, &end, 10);
+    if (end == height || *end || h < (window ? 360 : 720) || h > 4320) return 0;
+    out[0] = (unsigned)w;
+    out[1] = (unsigned)h;
+    return 1;
+}
+
+int cfg_display_size(const char *name, unsigned out[2]) {
+    int window = !strcmp(name, "TOTK_WINDOW_SIZE");
+    if (parse_display_size(cfg_value(name), window, out)) return 1;
+    parse_display_size(cfg_meta(name)->def, window, out);
+    return 0;
+}
+
 // The row's default as a number, for a set value that does not parse.
 static double default_number(const char *name) {
     return strtod(cfg_meta(name)->def, NULL);
@@ -1434,20 +1496,19 @@ int cfg_int(const char *name) {
 int cfg_bool(const char *name) { return strcmp(cfg_value(name), "0") != 0; }
 
 // ---- cfg_save: the file as lines, each with its line ending
-typedef struct { const char *s; size_t n; } Line;   // n includes the '\n' (and '\r') when present
+typedef struct { const char *s; size_t n, body; } Line;   // n includes the line ending, body excludes it
 
 static int line_count(const char *p, size_t size) {
     int n = 0;
-    for (size_t i = 0; i < size; i++) n += p[i] == '\n';
-    return n + 1;
+    for (size_t at = 0, body; at < size; n++) at += line_size(p + at, size - at, &body);
+    return n;
 }
 
 // The line's text without its ending, BOM and surrounding blanks, into out.
 static void line_text(const Line *l, int first, char *out, size_t cap) {
-    size_t n = l->n;
+    size_t n = l->body;
     const char *s = l->s;
     if (first && n >= 3 && !memcmp(s, "\xEF\xBB\xBF", 3)) s += 3, n -= 3;
-    while (n && (s[n - 1] == '\n' || s[n - 1] == '\r')) n--;
     if (n >= cap) n = cap - 1;
     memcpy(out, s, n);
     out[n] = 0;
@@ -1548,15 +1609,15 @@ int cfg_save_to(const char *path) {
     int *replace = malloc(sizeof(int) * ((size_t)nl + 1)), *after_key = malloc(sizeof(int) * (size_t)(n + 1));
     char *drop = calloc((size_t)nl + 1, 1);   // lines of a reset key
     if (!lines || !replace || !after_key || !drop) rt_fatal("cfg: out of memory writing totk.ini");
-    for (int i = 0, at = 0; i < nl; i++) {
-        size_t start = (size_t)at;
-        while ((uint64_t)at < size && text[at] != '\n') at++;
-        if ((uint64_t)at < size) at++;
-        lines[i] = (Line){text + start, (size_t)at - start};
+    size_t at = 0;
+    const char *eol = "\n";   // new lines follow the first ending; existing lines retain their own
+    for (int i = 0; i < nl; i++) {
+        size_t body, span = line_size(text + at, size - at, &body);
+        lines[i] = (Line){text + at, span, body};
+        if (i == 0 && span > body) eol = span - body == 2 ? "\r\n" : text[body] == '\r' ? "\r" : "\n";
+        at += span;
         replace[i] = -1;
     }
-    if (nl && !lines[nl - 1].n) nl--;   // the text ended with a newline: no last empty line
-    const char *eol = data && strstr(text, "\r\n") ? "\r\n" : "\n";
     char t[1024], k[128], sec[128];
     for (int e = 0; e < n; e++) {
         after_key[e] = -2;   // -2 clean, -1 append in a new section at the end, >= 0 insert after that line
@@ -1593,7 +1654,8 @@ int cfg_save_to(const char *path) {
     Out o = {0};
     for (int i = 0; i < nl; i++) {
         if (drop[i]) {
-            // the line leaves the file; keys inserted after it still need a line ending before them
+            // A reset removes the key, not the file's UTF-8 marker.
+            if (i == 0 && size >= 3 && !memcmp(text, "\xEF\xBB\xBF", 3)) put(&o, text, 3);
         } else if (replace[i] >= 0) {
             // keep the line's indentation and key spelling, put the new value after " = "
             const char *s = lines[i].s;
@@ -1605,14 +1667,13 @@ int cfg_save_to(const char *path) {
             put(&o, s, kn);
             puts_(&o, " = ");
             puts_(&o, entries[replace[i]].value);
-            int had_eol = len && s[len - 1] == '\n';
-            if (had_eol) puts_(&o, eol);
+            put(&o, lines[i].s + lines[i].body, lines[i].n - lines[i].body);
         } else {
             put(&o, lines[i].s, lines[i].n);
         }
         for (int e = 0; e < n; e++)
             if (after_key[e] == i) {
-                if (o.n && o.buf[o.n - 1] != '\n') puts_(&o, eol);
+                if (o.n && o.buf[o.n - 1] != '\n' && o.buf[o.n - 1] != '\r') puts_(&o, eol);
                 put_entry(&o, &entries[e], eol);
             }
     }
@@ -1620,7 +1681,7 @@ int cfg_save_to(const char *path) {
     for (int e = 0; e < n; e++) {
         if (after_key[e] != -1) continue;
         const char *want = section_of(entries[e].key);
-        if (o.n && o.buf[o.n - 1] != '\n') puts_(&o, eol);
+        if (o.n && o.buf[o.n - 1] != '\n' && o.buf[o.n - 1] != '\r') puts_(&o, eol);
         if (want) {
             if (o.n) puts_(&o, eol);
             puts_(&o, "[");

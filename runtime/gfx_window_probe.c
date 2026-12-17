@@ -141,8 +141,18 @@ int probe_window(void) {
     if (!source_create(&s)) return fail("source image");
 
     int w = 0, h = 0;
-    for (int i = 0; i < FRAMES; i++)
+    for (int i = 0; i < FRAMES; i++) {
         if (present_and_check(&s, i == 0, i, &w, &h)) return fail("presented pixels differ");
+        if (i == 0) {
+            // A held present must not expose the previous frame. The next iteration checks recovery.
+            const uint8_t *px;
+            VkFormat fmt;
+            gfx_present_hold(1);
+            vk_present_image(s.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_FORMAT_R8G8B8A8_UNORM, SRC_W, SRC_H, NULL);
+            gfx_present_hold(0);
+            if (vk_present_captured(&px, &w, &h, &fmt)) return fail("held present returned a stale capture");
+        }
+    }
     printf("probe-window: %d presents, readback %dx%d exact\n", FRAMES, w, h);
 
     // Focus: synthetic focus loss and gain, delivered synchronously on the window thread.
@@ -210,10 +220,12 @@ int probe_window(void) {
     vk_mem_shutdown();
     vk_shutdown();
     long errors = vk_validation_errors_total();
+    char validation[64];
+    vk_validation_summary(validation, errors);
     if (errors) {
-        printf("probe-window: FAILED (%ld validation errors)\n", errors);
+        printf("probe-window: FAILED (%s)\n", validation);
         return 1;
     }
-    printf("probe-window: passed (%d frames, %ld validation errors, vsync %.1f Hz)\n", FRAMES, errors, rate);
+    printf("probe-window: passed (%d frames, %s, vsync %.1f Hz)\n", FRAMES, validation, rate);
     return 0;
 }

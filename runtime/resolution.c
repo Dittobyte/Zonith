@@ -210,11 +210,10 @@ static void decide(void) {
     R.ow = R.aw = BASE_W;
     R.oh = R.ah = BASE_H;
     const char *o = cfg_value("TOTK_OUTPUT_RES");
-    unsigned w = 0, h = 0;
-    char tail;
-    if (sscanf(o, "%ux%u%c", &w, &h, &tail) == 2 && w >= 1280 && h >= 720 && w <= 7680 && h <= 4320) {
-        R.ow = R.aw = w & ~1u;
-        R.oh = R.ah = h & ~1u;
+    unsigned size[2];
+    if (cfg_display_size("TOTK_OUTPUT_RES", size)) {
+        R.ow = R.aw = size[0] & ~1u;
+        R.oh = R.ah = size[1] & ~1u;
         shape_fallback();
     } else {
         rt_log("resolution: TOTK_OUTPUT_RES=%s is not <width>x<height> in 1280x720..7680x4320; 1920x1080", o);
@@ -233,7 +232,7 @@ static void decide(void) {
     }
     const char *sr = cfg_value("TOTK_SHADOW_RES");
     if (strcmp(sr, "game")) {
-        unsigned n = (unsigned)atoi(sr);
+        int n = cfg_int("TOTK_SHADOW_RES");
         if (n >= 256 && n <= 4096 && !(n & 7)) R.shadow = n;
         else rt_log("resolution: TOTK_SHADOW_RES=%s is not game or a size 256..4096 (a multiple of 8); game", sr);
     }
@@ -461,10 +460,12 @@ int res_heapdef_plain(const void *in, size_t n) {
     return th > 0 && th <= (int32_t)TEX_HEAP_KIB;
 }
 
-int res_heapdef_build(const void *in, size_t n, void **out, size_t *out_n) {
+int res_heapdef_build(const void *in, size_t n, void **out, size_t *out_n, int *actor_grown) {
+    *actor_grown = 0;
     uint64_t extra = res_heap_extra_kib(), tex = tex_heap_extra_kib(), grass = res_grass_heap_extra_kib();
+    uint64_t actor_extra = draw_distance_actor_heap_extra_kib();
     *out = NULL;
-    if (!extra && !tex && !grass) return 0;
+    if (!extra && !tex && !grass && !actor_extra) return 0;
     Byml b;
     uint32_t heaps = 0;
     size_t dta_at = 0, gfx_at = 0;
@@ -514,6 +515,25 @@ int res_heapdef_build(const void *in, size_t n, void **out, size_t *out_n) {
             rt_log("resolution: HeapDef grass heap %d -> %d KiB (TOTK_GRASS_RANGE)", g, g2);
         } else
             rt_log("resolution: the HeapDef table has no grass heap; grass_range may run out of grass memory");
+    }
+    if (actor_extra) {
+        // ActorInstanceHeap and its parent Actor
+        size_t ai_at = heap_size_field(&b, heaps, "ActorInstanceHeap");
+        size_t a_at = heap_size_field(&b, heaps, "Actor");
+        int32_t ai = 0, a = 0;
+        if (ai_at && a_at) {
+            memcpy(&ai, b.p + ai_at, 4);
+            memcpy(&a, b.p + a_at, 4);
+        }
+        if (ai > 0 && a >= ai && a <= INT32_MAX - (int32_t)actor_extra) {
+            int32_t ai2 = ai + (int32_t)actor_extra, a2 = a + (int32_t)actor_extra;
+            memcpy(b.p + ai_at, &ai2, 4);
+            memcpy(b.p + a_at, &a2, 4);
+            *actor_grown = 1;
+            rt_log("resolution: HeapDef ActorInstanceHeap %d -> %d KiB, Actor %d -> %d KiB (TOTK_DRAW_DISTANCE)",
+                   ai, ai2, a, a2);
+        } else
+            rt_log("resolution: cannot grow ActorInstanceHeap and Actor for draw_distance");
     }
     size_t cap = ZSTD_compressBound(b.n);
     void *z = malloc(cap);
@@ -579,8 +599,8 @@ static void res_shadow_range(void) {
 // The grass map's values on page +128..+144 (the grass patch set): extent, step, the two texture sizes, and the
 // half extent main+0x206340c picks instead of the extent. On 1.1.0, +148 holds the reciprocal distance scale for
 // blade and cross-grass selection. Texture sizes stay multiples of 32.
-// grass_cut_px: the side of the smaller texture, the cut map the game's CPU code reads, once the set made it larger
-// than the game's 128; 0 otherwise (res_grass_cut_px).
+// In-place replay needs the cut map's actual side even below 128 to keep the previous frame's copy.
+// Zero means the default size (128), including when the requested percentage rounds to it.
 static uint32_t grass_cut_px;
 uint32_t res_grass_cut_px(void) { return grass_cut_px; }
 static void res_grass_range(void) {
@@ -607,7 +627,7 @@ static void res_grass_range(void) {
     float lod = sqrtf(100.0f / (float)pct), lodv[5] = {lod, lod, 1.0f, 1.0f, 1.0f};
     if (RT_V143) memcpy(page + 168, lodv, sizeof lodv);
     rt_patch_switch(set, 1);
-    if (t[1] > 128) grass_cut_px = t[1];
+    if (t[1] != 128) grass_cut_px = t[1];
     rt_log("resolution: grass map %g m, textures %ux%u and %ux%u, blade distance x%.2f, first far ring x%.2f "
            "(TOTK_GRASS_RANGE=%d)",
            f[0], t[0], t[0], t[1], t[1], RT_V143 ? 1.0f / lod : 1.0f, RT_V143 ? 1.0f / (lod * lod) : 1.0f, pct);
@@ -736,6 +756,9 @@ void res_fov_live(void) {
     pct = pct < FOV_MIN ? FOV_MIN : pct > FOV_MAX ? FOV_MAX : pct;
     int vp = vert_plus_k != 1 && cfg_bool("TOTK_VERT_PLUS");
     if (pct == shown && vp == shown_vp) return;
+    // Graphics probes can present without loading the game. Leave the change pending until the patch page exists.
+    uint8_t *page = rt_patch_page();
+    if (set >= 0 && !page) return;
     shown = pct, shown_vp = vp;
     if (set < 0) {
         if (pct != 100 || vp)
@@ -743,7 +766,7 @@ void res_fov_live(void) {
         return;
     }
     float k = pct / 100.0f * (vp ? vert_plus_k : 1);
-    memcpy((uint8_t *)rt_patch_page() + 60, &k, sizeof k);   // before the switch: a site that sees it on reads k
+    memcpy(page + 60, &k, sizeof k);   // before the switch: a site that sees it on reads k
     rt_patch_switch(set, k != 1);
     if (vp)
         rt_log("resolution: field of view %d%% of the game's, times %.4f for Vert+ (the 16:9 width at this narrower "

@@ -49,7 +49,19 @@ The install folder (`main.c` `portable_paths()` reads this layout; it stays port
 
 ## Updating the port
 
-The player runs a newer installer on the same folder. It reads `totk-install.json`, keeps `romfs/`, `exefs/`,
+The menu checks GitHub Releases once at startup through the kit's Python or the Linux AppImage
+(`runtime/ui/updates.cpp`, `installer/updates.py`). A failed automatic check stays quiet. The default channel is
+Stable. Selecting Preview in Game → Updates includes release candidates and records the choice in
+`build-cache/update-channel`. No package is downloaded until the player selects Update.
+
+The worker checks the selected tag again, verifies the asset size and SHA-256 against the GitHub release metadata,
+then starts the downloaded Setup with `--self-update DIR --wait-pid PID`. Setup waits for the game to exit before
+updating that folder. It asks for missing inputs if needed and relaunches the game on success. Windows stages Setup
+in `build-cache/update-setup`. Linux alternates two AppImage paths in `build-cache/update-appimages`
+to keep the current rebuild command usable while the new image downloads. Setup leaves older AppImages directly
+in `build-cache` alone and reuses the download directory only if it has the `.totk-download` marker.
+
+The player can also run a newer installer on the same folder manually. It reads `totk-install.json`, keeps `romfs/`, `exefs/`,
 `shared-fonts/`, `profile/` and `totk.ini` after checking their hashes, replaces `build-kit/` with its own files,
 rebuilds `totk.exe` and re-prepares the shaders. The setup is an installer and updater: nothing after the install needs
 its folder. An install made by a setup before the build kit kept its temp folder in that setup's folder
@@ -357,7 +369,8 @@ type-2 runtime: no libfuse2 needed on the host). The player makes it executable 
 Desktop Mode. The command-line setup needs the desktop session's display (`DISPLAY` or `WAYLAND_DISPLAY`) because preparing the
 shaders opens a window; the check step fails at once without it. Building the release also needs `make` and `pkg-config`. The bundled Tcl/Tk 9.0.4 is rebuilt with
 Xft against the sniper sysroot so Russian text uses system TrueType fonts. The setup builds the game into the folder they pick, as on Windows, and the game is `totk` there with
-`libSDL3.so.0` beside it. The folder inside the AppImage:
+`libSDL3.so.0` and `libdecor-0.so.0` beside it. Both are direct dependencies so the executable's
+`$ORIGIN` search path finds the matching pair even on systems with an older libdecor (#512). The folder inside the AppImage:
 
 ```
 AppRun                starts python/bin/python3 -m installer.gui (no bytecode written into the read-only mount), or
@@ -371,12 +384,12 @@ llvm/                 LLVM 23 (clang, lld, llvm-ar) and llvm/sysroot: the files 
                       game's compile and link read (about 130 files)
 runtime/              libtotkrt.a, libtotkrt-v2.a, headers, the install-side sources, totk.png; deps/ with the Vulkan
                       headers, VMA and a static zstd
-bin/                  totk_xlate, hactool, ninja, libSDL3.so.0
+bin/                  totk_xlate, hactool, ninja, libSDL3.so.0, libdecor-0.so.0
 ```
 
 - What we compile is built against the sniper sysroot (glibc 2.31): the game, hostcheck, hactool and the translator
   need no newer glibc. The game links Opus, libvpx, zstd and libstdc++ statically and needs only glibc, the system's
-  Vulkan loader and the SDL3 beside it. The setup itself needs glibc 2.34 (Ubuntu 22.04, Debian 12, Fedora 35,
+  Vulkan loader and the SDL3 and libdecor beside it. The setup itself needs glibc 2.34 (Ubuntu 22.04, Debian 12, Fedora 35,
   SteamOS 3): the official LLVM binaries and the `cryptography` wheel are built against it. `make_release_linux.py`
   checks every ELF file in the folder against that floor (`check_glibc`), and the setup's check step stops with one
   message on an older system.
@@ -386,6 +399,9 @@ bin/                  totk_xlate, hactool, ninja, libSDL3.so.0
   same reason: RADV fills its default folder in `~/.cache` up to 1 GB.
 - The window follows `LANG` for English or Russian, cancels through SIGTERM to the CLI's process group (the CLI handles
   it as Ctrl+Break on Windows) and opens the finished folder with `xdg-open`.
+- After a successful graphical install, the setup writes `totk.desktop` to the user's XDG applications directory
+  and, if selected, to the desktop reported by `xdg-user-dir DESKTOP`. Some desktops require the user to allow
+  launching the desktop file. Rebuilding for mods leaves both entries alone.
 - Requirements beyond Windows': Linux 6.7 or later (the write watch, `docs/building.md`) and glibc 2.34.
 - Building the release needs one game version extracted and lifted (`tools/extract.py`, `recomp/gen.py`, either
   version): the runtime library includes the generated `layout.h`, whose shared part (`MOD_COUNT`, `MOD_MAIN_BASE`)

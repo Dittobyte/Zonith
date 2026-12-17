@@ -5,7 +5,7 @@
 A first install needs every option. --firmware names the Switch firmware folder (an unpacked firmware or an emulator's
 Contents/registered); the setup extracts the system shared fonts from it when the language is Chinese, Korean or
 Traditional Chinese. On a folder with totk-install.json (resume after a cancel or failure, or update with a newer
-release) only --dest is needed: --lang defaults to the recorded language, and the game files are needed only when the
+release) only --dest is needed: --lang defaults to the current totk.ini choice (including automatic selection) or the recorded language, and the game files are needed only when the
 extraction has to run again. Prints JSON events on stdout (events.py). Exit code: 0 done, 1 failed, 2 bad command
 line, 3 cancelled (Ctrl+C or Ctrl+Break).
 
@@ -53,8 +53,8 @@ def parser():
     ap.add_argument('--firmware', type=Path, metavar='DIR', help='Switch firmware folder (Contents/registered) for the '
                                                                  'shared fonts of Chinese, Korean and Traditional '
                                                                  'Chinese text')
-    ap.add_argument('--lang', metavar='CODE', help='game language, a Switch language code (en-US, en-GB, ja, de, ru, '
-                                                   '...)')
+    ap.add_argument('--lang', metavar='CODE', help='game language, auto or a Switch language code (en-US, en-GB, ja, '
+                                                   'de, ru, ...)')
     ap.add_argument('--dest', type=Path, metavar='DIR', help='install folder (required)')
     ap.add_argument('--root', type=Path, metavar='DIR', help='release folder or repository (default: the folder above '
                                                              'installer/)')

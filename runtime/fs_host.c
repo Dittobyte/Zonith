@@ -141,7 +141,7 @@ static void remove_note(const char *path) {
 
 // Remove a directory tree; a link (symbolic link, junction) is removed as a link, never followed. 0 also when
 // nothing is there.
-static int remove_tree(const char *path) {
+static int remove_tree_impl(const char *path, int repair_work) {
     int kind = plat_fs_kind(path);
     if (kind == PLAT_FS_MISSING) return 0;
     if (kind == PLAT_FS_FILE) {
@@ -156,11 +156,12 @@ static int remove_tree(const char *path) {
     }
     int bad = 0;
     if (kind == PLAT_FS_DIR) {
+        if (repair_work) plat_fs_prepare_dir_removal(path);
         Listing l;
         list_dir(path, &l);
         for (int i = 0; i < l.n; i++) {
             char *child = join(path, l.e[i].name);
-            bad |= remove_tree(child);
+            bad |= remove_tree_impl(child, repair_work);
             free(child);
         }
         listing_free(l.e, l.n);
@@ -172,13 +173,16 @@ static int remove_tree(const char *path) {
     return bad;
 }
 
+static int remove_tree(const char *path) { return remove_tree_impl(path, 0); }
+
 // remove_tree, tried again every 50 ms for up to 2 s while another process (the previous run still exiting, a virus
 // scanner, a sync client) holds a file in the tree. The failing path and its OS error stay in remove_failed.
 #define MOVE_TRIES 40   // 2 s, also move_dir's
 static int remove_tree_retry(const char *path) {
     for (int i = 0;; i++) {
         *remove_failed = 0;
-        if (!remove_tree(path)) return 0;
+        // Only recovery of the discarded working copy retries with directory write access.
+        if (!remove_tree_impl(path, i == 1)) return 0;
         if (i == MOVE_TRIES) return -1;
         plat_sleep_ms(50);
     }
@@ -215,6 +219,7 @@ static int remove_tree_retry(const char *path) {
 static char tx_root[1100], backup_root[1100], new_root[1100], old_root[1100];
 static char ready_root[1100];   // the newest finished commit not swapped in, empty when none
 static unsigned ready_seq;      // the highest ready-<n> this run made or found
+static Listing superseded;      // older ready directories to remove before swapping in ready_root
 static PlatMutex tx_lock = PLAT_MUTEX_INIT;   // taken before lock, never inside it
 static int save_mounts;                  // M_SAVE mounts: the working copy exists while this is above 0
 
@@ -369,20 +374,56 @@ static int same_tree(const char *a, const char *b) {
     return same;
 }
 
-static int name_cmp(const void *a, const void *b) { return strcmp(a, b); }
+// Only rotate names the game generates. A player's "1-before-update" or a renamed backup ending in
+// "-manual" must neither set the next timestamp nor be recursively deleted as an old backup.
+static int backup_name(const char *s) {
+    const char *digits = "0123456789";
+    if (strspn(s, digits) != 8 || s[8] != '-' || strspn(s + 9, digits) != 6 || s[15] != '-' ||
+        strspn(s + 16, digits) != 3) return 0;
+    int year, month, day, hour, minute, second;
+    if (sscanf(s, "%4d%2d%2d-%2d%2d%2d", &year, &month, &day, &hour, &minute, &second) != 6) return 0;
+    static const int days[] = {0, 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    int leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    if (!year || month < 1 || month > 12 || day < 1 || day > days[month] + (month == 2 && leap) ||
+        hour > 23 || minute > 59 || second > 59) return 0;
+    if (!s[19]) return 1;
+    // Collisions use -001, -002, ...; older builds used -1, -2, ...
+    if (s[19] != '-' || !s[20]) return 0;
+    const char *suffix = s + 20;
+    size_t n = strspn(suffix, digits);
+    // Leave oversized counters alone. Eighteen digits leave room for the increment in rotate_backup.
+    return !suffix[n] && n <= 18 && (suffix[0] != '0' || (n == 3 && strcmp(suffix, "000")));
+}
 
-// The backups' folder names (digits first), sorted: oldest first, as rotate_backup names them in creation order.
-static int backup_names(char (*names)[48]) {
-    int n = 0;
+// Only called on validated names. Order equal timestamps by collision number: -1000 follows -999,
+// and older unpadded numbers such as -9 precede -010.
+static unsigned long long backup_number(const char *name) {
+    return name[19] ? strtoull(name + 20, NULL, 10) : 0;
+}
+
+static int backup_cmp(const void *a, const void *b) {
+    int cmp = strncmp(a, b, 19);
+    if (cmp) return cmp;
+    unsigned long long x = backup_number(a), y = backup_number(b);
+    return x == y ? strcmp(a, b) : x < y ? -1 : 1;
+}
+
+// A restored archive can contain more than 64 backups. Include every valid name when picking the newest
+// and pruning, regardless of the order the filesystem returns them in.
+typedef char BackupName[48];
+static BackupName *backup_names(int *count) {
     Listing l;
     list_dir(backup_root, &l);
+    BackupName *names = calloc((size_t)l.n + 1, sizeof *names);
+    need(names != NULL, "save backup names");
+    int n = 0;
     for (int i = 0; i < l.n; i++)
-        if (l.e[i].kind == PLAT_FS_DIR && l.e[i].name[0] >= '0' && l.e[i].name[0] <= '9' && strlen(l.e[i].name) < 48 &&
-            n < 64)
+        if (l.e[i].kind == PLAT_FS_DIR && backup_name(l.e[i].name))
             strcpy(names[n++], l.e[i].name);
     listing_free(l.e, l.n);
-    qsort(names, (size_t)n, sizeof *names, name_cmp);
-    return n;
+    qsort(names, (size_t)n, sizeof *names, backup_cmp);
+    *count = n;
+    return names;
 }
 
 // Move old to save-backup/<UTC time> and delete all backups but the newest SAVE_BACKUPS. The name always sorts after
@@ -390,21 +431,17 @@ static int backup_names(char (*names)[48]) {
 // time and the next -NNN suffix. A name that sorted lower would be the first one pruned, losing the backup just made.
 static void rotate_backup(void) {
     if (!exists(old_root)) return;
-    static char names[64][48];
-    int n = backup_names(names);
+    int n;
+    BackupName *names = backup_names(&n);
     uint64_t ns = plat_unix_time_ns();
     struct tm t;
     plat_gmtime((int64_t)(ns / 1000000000u), &t);
     char name[48];
-    int len = snprintf(name, sizeof name, "%04d%02d%02d-%02d%02d%02d-%03u", t.tm_year + 1900, t.tm_mon + 1, t.tm_mday,
-                       t.tm_hour, t.tm_min, t.tm_sec, (unsigned)(ns / 1000000u % 1000u));
-    const char *newest = n ? names[n - 1] : "";
-    if (strcmp(name, newest) <= 0 && strlen(newest) >= (size_t)len) {
-        unsigned k = 0;
-        sscanf(newest + len, "-%u", &k);   // no suffix: k stays 0
-        do   // until it sorts after newest, even after an unpadded "-1" of older builds
-            snprintf(name, sizeof name, "%.*s-%03u", len, newest, ++k);
-        while (strcmp(name, newest) <= 0 && k < 100000);
+    snprintf(name, sizeof name, "%04d%02d%02d-%02d%02d%02d-%03u", t.tm_year + 1900, t.tm_mon + 1, t.tm_mday,
+             t.tm_hour, t.tm_min, t.tm_sec, (unsigned)(ns / 1000000u % 1000u));
+    if (n && strcmp(name, names[n - 1]) <= 0) {
+        const char *newest = names[n - 1];
+        snprintf(name, sizeof name, "%.19s-%03llu", newest, backup_number(newest) + 1);
     }
     char *dst = join(backup_root, name);
     if (move_dir(old_root, dst, MOVE_TRIES)) {
@@ -412,12 +449,14 @@ static void rotate_backup(void) {
         remove_tree(old_root);
     }
     free(dst);
-    n = backup_names(names);
+    free(names);
+    names = backup_names(&n);
     for (int i = 0; i + SAVE_BACKUPS < n; i++) {
         char *p = join(backup_root, names[i]);
         remove_tree(p);
         free(p);
     }
+    free(names);
 }
 
 // The newest save: the finished commit waiting to be swapped in, else the committed save.
@@ -517,6 +556,18 @@ static int swap_in_inplace(void) {
 }
 static int swap_in(void) {
     if (!*ready_root) return 0;
+    // If cleanup leaves even part of an older ready directory, recovery would pick it once ready_root moved away.
+    while (superseded.n) {
+        char *path = superseded.e[superseded.n - 1].name;
+        if (remove_tree(path)) {
+            rt_log("fs: cannot remove superseded save %s; the newest save waits in %s", path, ready_root);
+            return -1;
+        }
+        free(path);
+        superseded.n--;
+    }
+    free(superseded.e);
+    superseded = (Listing){0};
     rotate_backup();   // an old left by a failed (5): (3) needs its name
     if (plat_fs_kind(save_root) == PLAT_FS_LINK) return swap_in_inplace();
     int mv = exists(save_root) ? move_dir(save_root, old_root, SWAP_TRIES) : 0;
@@ -542,12 +593,33 @@ static int swap_in(void) {
     return 0;
 }
 
-// The number n of a "ready-<n>" name, 0 for any other name.
+// Only save_commit_locked's ready-%010u names can supersede a finished save. Parse in a
+// wider type because unsigned long is 32 bits on Windows and strtoul saturates on overflow.
 static unsigned ready_number(const char *name) {
-    char *end;
-    if (strncmp(name, "ready-", 6) || name[6] < '0' || name[6] > '9') return 0;
-    unsigned long n = strtoul(name + 6, &end, 10);
-    return *end || n > 0xffffffffu ? 0 : (unsigned)n;
+    if (strncmp(name, "ready-", 6) || strspn(name + 6, "0123456789") != 10 || name[16]) return 0;
+    unsigned long long n = strtoull(name + 6, NULL, 10);
+    return n > 0xffffffffu ? 0 : (unsigned)n;
+}
+
+// Sequence zero is not recoverable. Before reusing low numbers, make sure no older directory
+// can outrank them. If the last commit still waits, rename it atomically so either name recovers it.
+static int restart_ready_sequence(void) {
+    Listing l;
+    int bad = list_dir(tx_root, &l);
+    for (int i = 0; i < l.n && !bad; i++) {
+        unsigned n = ready_number(l.e[i].name);
+        if (l.e[i].kind == PLAT_FS_DIR && n && (!*ready_root || n != ready_seq)) bad = 1;
+    }
+    listing_free(l.e, l.n);
+    if (bad) return -1;
+    if (*ready_root) {
+        char first[1100];
+        snprintf(first, sizeof first, "%s/ready-0000000001", tx_root);
+        if (move_dir(ready_root, first, MOVE_TRIES)) return -1;
+        snprintf(ready_root, sizeof ready_root, "%s", first);
+    }
+    ready_seq = *ready_root ? 1 : 0;
+    return 0;
 }
 
 // Startup: the newest finished commit into ready_root; the older ones, which it supersedes, are deleted.
@@ -557,11 +629,12 @@ static void ready_scan(void) {
     *ready_root = 0, ready_seq = 0;
     for (int i = 0; i < l.n; i++)
         if (l.e[i].kind == PLAT_FS_DIR && ready_number(l.e[i].name) > ready_seq) ready_seq = ready_number(l.e[i].name);
+    // Queue the deletions for swap_in so a failed removal keeps the newest commit in place.
     for (int i = 0; i < l.n; i++) {
         unsigned n = l.e[i].kind == PLAT_FS_DIR ? ready_number(l.e[i].name) : 0;
         char *p = n ? join(tx_root, l.e[i].name) : NULL;
         if (n == ready_seq && p) snprintf(ready_root, sizeof ready_root, "%s", p);
-        else if (p) remove_tree(p);
+        else if (p) listing_add(p, PLAT_FS_DIR, 0, &superseded);
         free(p);
     }
     listing_free(l.e, l.n);
@@ -570,6 +643,8 @@ static void ready_scan(void) {
 // Startup: finish or roll back an interrupted Commit and drop uncommitted changes (the rule above).
 static void save_recover(void) {
     const char *did = "nothing to recover";
+    listing_free(superseded.e, superseded.n);
+    superseded = (Listing){0};
     ready_scan();
     int has_save = exists(save_root);
     if (exists(new_root) && !has_save && !*ready_root) {
@@ -637,6 +712,11 @@ static uint32_t save_commit_locked(void) {
                waits ? "; the newest save waits in save-tx" : "");
         return 0;
     }
+    if (ready_seq == 0xffffffffu && restart_ready_sequence()) {
+        rt_log("fs: save commit: cannot restart the ready sequence; the newest save is unchanged");
+        remove_tree(new_root);
+        return FS_R_INVALID_ARGUMENT;
+    }
     char ready[1100];
     snprintf(ready, sizeof ready, "%s/ready-%010u", tx_root, ready_seq + 1);
     if (move_dir(new_root, ready, MOVE_TRIES)) {
@@ -645,7 +725,7 @@ static uint32_t save_commit_locked(void) {
         return FS_R_INVALID_ARGUMENT;
     }
     ready_seq++;
-    if (*ready_root) remove_tree(ready_root);   // superseded: the working copy it was made from held all of it
+    if (*ready_root) listing_add(ready_root, PLAT_FS_DIR, 0, &superseded);
     snprintf(ready_root, sizeof ready_root, "%s", ready);
     commits++;
     memcpy(last_slot, changed_slot, sizeof last_slot);
@@ -679,6 +759,14 @@ uint32_t fs_save_commits(char *slot, size_t cap) {
     snprintf(slot, cap, "%s", last_slot);
     plat_mutex_unlock(&tx_lock);
     return n;
+}
+
+int fs_save_try_commits(uint32_t *count, char *slot, size_t cap) {
+    if (!plat_mutex_trylock(&tx_lock)) return 0;
+    *count = commits;
+    snprintf(slot, cap, "%s", last_slot);
+    plat_mutex_unlock(&tx_lock);
+    return 1;
 }
 
 // The folder slot of the newest save to dst (replaced). 0 on success.
@@ -2412,6 +2500,18 @@ static void probe_save_tx(const uint64_t *uid) {
     CHECK(tx_write(a, 1) && tx_write(b, 1) && tx_commit() == 0 && tx_read_committed("tx_a.sav") == 1,
           "Commit of generation 1");
 
+    // A higher number in an unrelated directory must not displace the only finished commit.
+    char *finished = join(tx_root, "ready-0000000002"), *other = join(tx_root, "ready-9");
+    CHECK(!move_dir(save_root, finished, MOVE_TRIES) && !plat_fs_mkdir(other), "stage recovery name check");
+    probe_restart(uid);
+    CHECK(tx_read(a) == 1 && tx_read(b) == 1 && exists(other), "recovery used a noncanonical commit name");
+    CHECK(!remove_tree(other), "clean up recovery name check");
+    free(other);
+    free(finished);
+    CHECK(!ready_number("ready-00000000009") && !ready_number("ready-4294967296") &&
+          !ready_number("ready-0000000000") && !ready_number("ready-0000000003-old") &&
+          ready_number("ready-4294967295") == 0xffffffffu, "ready name bounds");
+
     // uncommitted changes: the game reads them; the committed save and the next start do not see them
     CHECK(tx_write(a, 2) && tx_write("save:/tx_c.sav", 2), "uncommitted writes");
     CHECK(tx_read(a) == 2 && tx_read("save:/tx_c.sav") == 2, "reads do not see the game's uncommitted writes");
@@ -2420,10 +2520,31 @@ static void probe_save_tx(const uint64_t *uid) {
     probe_restart(uid);
     CHECK(tx_read(a) == 1 && tx_read("save:/tx_c.sav") == -1, "an uncommitted write survived a restart");
 
-    // committed changes survive a restart; an Unmount without Commit drops changes
-    CHECK(tx_write(a, 3) && tx_write(b, 3) && tx_commit() == 0, "Commit of generation 3");
+    // Recover the highest valid sequence. Interrupt the next commit just after its ready rename.
+    char *last = join(tx_root, "ready-4294967295");
+    CHECK(!move_dir(save_root, last, MOVE_TRIES), "stage the last ready sequence");
+    probe_restart(uid);
+    CHECK(tx_write(a, 3) && tx_write(b, 3), "write generation 3");
+    tx_crash_at = 4;   // two files, staging complete, ready rename
+    tx_commit();
+    CHECK(tx_dead && *ready_root, "interrupt generation 3 at the commit point");
     probe_restart(uid);
     CHECK(tx_read(a) == 3 && tx_read(b) == 3, "a commit lost in a restart");
+
+    // A still-pending commit must also survive a restart immediately after renumbering.
+    CHECK(!move_dir(save_root, last, MOVE_TRIES), "stage a pending last sequence");
+    ready_scan();
+    char *stale = join(tx_root, "ready-0000000008");
+    CHECK(!plat_fs_mkdir(stale) && restart_ready_sequence() && exists(last),
+          "refuse to renumber past another pending commit");
+    CHECK(!remove_tree(stale) && !restart_ready_sequence() && ready_seq == 1 && exists(ready_root),
+          "renumber the only pending commit");
+    free(stale);
+    free(last);
+    probe_restart(uid);
+    CHECK(tx_read(a) == 3 && tx_read(b) == 3, "renumbering lost the pending commit");
+
+    // An Unmount without Commit drops changes.
     CHECK(tx_write(a, 4), "write before Unmount");
     CALL(S_UNMOUNT, U("save"));
     CHECK(RES(S_MOUNT_SAVE, U("save"), U(uid)) == 0 && tx_read(a) == 3, "Unmount without Commit kept the change");
@@ -2459,6 +2580,27 @@ static void probe_save_tx(const uint64_t *uid) {
     int backups = count_dirs(backup_root);
     CHECK(backups == SAVE_BACKUPS, "save-backup holds %d saves", backups);
 
+    CHECK(backup_name("20240229-235959-999") && backup_name("20240229-235959-999-1") &&
+          backup_name("20240229-235959-999-001") && !backup_name("20230229-235959-999") &&
+          !backup_name("20240229-235959-999-") && !backup_name("20240229-235959-999-000"),
+          "save backup timestamp and collision suffixes");
+    CHECK(backup_cmp("20240229-235959-999-9", "20240229-235959-999-010") < 0 &&
+          backup_cmp("20240229-235959-999-99999", "20240229-235959-999-100000") < 0 &&
+          backup_cmp("20240229-235959-999-99999", "20240301-000000-000") < 0,
+          "save backup order across a collision or date change");
+    char *manual = join(backup_root, "1-before-update");
+    char *renamed = join(backup_root, "20000101-000000-000-manual");
+    make_dirs(manual);
+    make_dirs(renamed);
+    // A restored archive may contain more automatic backups than one directory listing batch.
+    for (int i = 0; i < 70; i++) {
+        char name[48];
+        snprintf(name, sizeof name, "20000101-000000-%03d", i);
+        char *path = join(backup_root, name);
+        make_dirs(path);
+        free(path);
+    }
+
     // a Commit writes the changed file and links the unchanged one to the committed save it replaces
     int kept = committed;
     CHECK(tx_write(a, ++gen) && tx_commit() == 0 && tx_read_committed("tx_a.sav") == gen &&
@@ -2466,13 +2608,21 @@ static void probe_save_tx(const uint64_t *uid) {
           tx_links_committed("tx_a.sav") == 1, "Commit of one changed file: tx_a %d links, tx_b %d links",
           tx_links_committed("tx_a.sav"), tx_links_committed("tx_b.sav"));
     committed = gen;
+    CHECK(exists(manual) && exists(renamed) && count_dirs(backup_root) == SAVE_BACKUPS + 2,
+          "save rotation pruned a manual folder or retained too many automatic backups");
+    free(manual);
+    free(renamed);
 
     // a Commit that changed no byte (the game rewrites its files at start) makes no new save and no backup
-    static char backups_before[64][48], backups_after[64][48];
-    int nbefore = backup_names(backups_before);
-    CHECK(tx_write(a, committed) && tx_commit() == 0 && tx_read_committed("tx_a.sav") == committed &&
-          backup_names(backups_after) == nbefore && !memcmp(backups_before, backups_after, sizeof backups_before),
+    int nbefore, nafter;
+    BackupName *before = backup_names(&nbefore);
+    CHECK(tx_write(a, committed) && tx_commit() == 0 && tx_read_committed("tx_a.sav") == committed,
+          "Commit of unchanged bytes");
+    BackupName *after = backup_names(&nafter);
+    CHECK(nafter == nbefore && !memcmp(before, after, (size_t)nbefore * sizeof *before),
           "a Commit of unchanged bytes made a backup");
+    free(before);
+    free(after);
 
     // the background commit: a write right after Commit waits for it and stays out of it; an Unmount right after
     // Commit waits for it and keeps it
@@ -2505,6 +2655,23 @@ static void probe_save_tx(const uint64_t *uid) {
           "the held-open Commits after the file was closed and a restart: tx_a %d, on disk %d, expected %d",
           tx_read(a), tx_read_committed("tx_a.sav"), pending);
     committed = pending;
+
+    // A file held without delete sharing leaves a partly deleted older commit. It must never win a later restart.
+    char *older = join(tx_root, "ready-0000000001");
+    CHECK(!move_dir(save_root, older, MOVE_TRIES), "stage a pending save");
+    ready_scan();
+    held_path = join(older, "tx_a.sav");
+    held = plat_file_open(held_path);
+    free(held_path);
+    free(older);
+    committed = ++gen;
+    CHECK(held && tx_write(a, committed) && tx_write(b, committed) && tx_commit() == 0, "supersede a held save");
+    probe_restart(uid);
+    CHECK(tx_read(a) == committed && tx_read(b) == committed, "a held older commit displaced the newest save");
+    if (held) plat_file_close(held);
+    probe_restart(uid);
+    CHECK(tx_read_committed("tx_a.sav") == committed && tx_read_committed("tx_b.sav") == committed,
+          "a superseded commit survived recovery");
 
     // the read-only mount shows the committed save and refuses changes
     CHECK(tx_write(a, 99) && RES(S_MOUNT_SAVE_RO, U("ro"), TOTK_APPLICATION_ID, U(uid)) == 0 &&
