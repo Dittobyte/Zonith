@@ -6,7 +6,7 @@ lifts and compiles the game (`check_content` runs over both folders before they 
 
 ## Steps
 
-1. Bump `VERSION` (and the README badge) in a pull request and merge it.
+1. Bump `VERSION` in a pull request and merge it.
 2. Actions → **Release** → *Run workflow* on `main`, with the notes (short Added / Changed / Fixed one-liners) and
    *publish* ticked. Without *publish* the run only builds, and keeps both files as the run's artifacts.
 
