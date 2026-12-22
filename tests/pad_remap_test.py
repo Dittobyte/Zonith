@@ -18,6 +18,7 @@ DRIVER = r'''
 #include "input_map.h"
 static char saved[ACTION_COUNT][INPUT_BINDING_TEXT_MAX];
 void rt_log(const char *fmt, ...) { (void)fmt; }
+const int rt_game_version = 143;   // input_prompts_live_ok reads the game build
 const char *cfg_get(const char *key) {
     if (strncmp(key, "TOTK_BIND_", 10)) return NULL;
     for (int a = 0; a < ACTION_COUNT; a++)

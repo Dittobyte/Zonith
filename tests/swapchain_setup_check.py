@@ -24,6 +24,7 @@ typedef struct { int sType; } VkSemaphoreCreateInfo;
 typedef struct { int sType, image, viewType, format, subresourceRange[5]; } VkImageViewCreateInfo;
 static int g_sc, g_sc_img[MAX_IMAGES], g_sc_view[MAX_IMAGES], g_render_done[MAX_IMAGES];
 static uint32_t g_sc_n;
+uint32_t g_sc_min;   // teardown resets it with g_sc_n (not static: the harness never reads it)
 static const char *g_present_got;
 static int result, length, fail_at, calls, sems, views, destroyed;
 
