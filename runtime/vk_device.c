@@ -227,7 +227,6 @@ static const char *missing_feature(const VkPhysicalDeviceFeatures *h, const VkPh
     if (!f13->synchronization2) return "synchronization2";
     if (!h->shaderStorageImageWriteWithoutFormat) return "shaderStorageImageWriteWithoutFormat";
     if (!clip->depthClipControl) return "depthClipControl";
-    if (!h->shaderInt64) return "shaderInt64";
     if (!h->samplerAnisotropy) return "samplerAnisotropy";
     if (!h->independentBlend) return "independentBlend";
     if (!h->geometryShader) return "geometryShader";
