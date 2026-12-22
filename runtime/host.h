@@ -165,6 +165,7 @@ uint32_t mem_unmap_physical(uint64_t a, uint64_t n);                            
 int mem_info(uint32_t id, uint64_t *out);                  // GetInfo memory ids 2-7, 12-17, 21, 22, 28; 0 if not a memory id
 void *mem_kernel_alloc(uint64_t size, uint64_t align);     // zeroed, guest-visible, in the kernel region; align <= 64 KiB
 uint64_t mem_written_pages(uint64_t addr, uint64_t size, uint64_t *pages, uint64_t max);
+uint64_t mem_written_pages_ex(uint64_t addr, uint64_t size, uint64_t *pages, uint64_t max, int *complete);
                                                            // GetWriteWatch(RESET): fills pages[] (4 KiB addresses)
                                                            // with the pages of [addr, addr+size) written since the
                                                            // last call, returns their count (at most max; a page
@@ -355,6 +356,8 @@ float res_dlss_lod_bias(void);                             // TOTK_DLSS upscalin
 int res_dlss_mode(const char *mode);                       // TOTK_DLSS changed while running: new scene size
 int res_dlss_dll(void);                                    // the DLSS library is next to the executable
 int res_ffx_dlls(void);                                    // AMD's two FSR 4 libraries are (Windows; 0 elsewhere)
+int res_xess_lib(void);                                    // Intel's libxess is next to the executable (Windows; 0 elsewhere, intel/xess#71)
+enum { FNPROF_RES = 1, FNPROF_DIAMOND = 2 };
 void res_fn_hit(uint64_t addr, uint64_t x0);               // main.c fnprof_hit: catches the renderer at start
 void res_present(Cpu *c);                                  // nvnQueuePresentTexture: applies a pending scene size
 void res_sizes(unsigned out[2], unsigned scene[2]);      // the output and scene sizes in effect (the game's own

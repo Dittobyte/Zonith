@@ -47,7 +47,7 @@ def interp(venv):
 
 # name: (venv, needs, args, why the need is there)
 #   venv: .venv | .venv-py314 | system (the standalone base interpreter)
-#   needs: None | needs joined by '+' (exefs | exe | romfs | embed | gui | cc | clang | linux-user | ninja)
+#   needs: None | needs joined by '+' (exefs | exe | romfs | embed | gui | cc | clang | linux-user | ninja | user_site)
 #   name: the script below tests/, without .py (diff/simd is tests/diff/simd.py)
 TESTS = {
     # ---- no game files, no build ----
@@ -55,15 +55,19 @@ TESTS = {
     'fpform_check':             ('.venv', 'cc', [], 'compiles the FP helpers in both forms with clang'),
     'vk_fault_report_test':     ('system', 'cc+vkheaders', ['--cc', '<cc>'], 'checks device loss with a mock driver'),
     'excl_mt':                  ('.venv', 'cc', [], 'compiles the threaded exclusive-monitor harness with clang'),
+    'profile_lock_check': ('.venv', 'cc', ['--cc', '<cc>'], 'checks profile exclusion across real OS processes'),
     'check_isa_test':           ('.venv', None, [], ''),
     'build_command_test':       ('.venv', 'ninja', [], 'checks command arguments through Ninja'),
+    'hostcheck_test':           ('.venv-py314', None, [], ''),
     'compile_budget_test':      ('.venv', None, [], ''),
     'extract_skip_base_romfs_test': ('.venv-py314', None, [], ''),
     'perf_summary_test':        ('.venv', None, [], ''),
+    'playtime_parse_test': ('.venv', 'cc', [], 'compiles the production playtime parser'),
     'pack_shader_cache_test':   ('.venv', None, [], ''),
     'spin_waits_test':          ('.venv', None, [], ''),
     'prof_report_test':         ('.venv', None, [], ''),
     'worktree_test':            ('.venv', None, [], ''),
+    'quicksave_preservation_test': ('.venv', 'cc', ['--cc', '<cc>', '--out', '<out>'], 'compiles quicksave publication and recovery with injected faults'),
     'run_game_test':            ('.venv', None, [], ''),
     'input_binding_roundtrip_test': ('.venv', 'cc', ['--cc', '<cc>', '--out', '<out>'], 'checks the production binding reader and Controls writer'),
     'save_recovery_test':       ('system', 'clang+linux-user', [], 'checks save recovery after a partial deletion'),
@@ -72,8 +76,9 @@ TESTS = {
     'zstd_ranges_check': ('.venv', 'cc', ['--cc', '<cc>'], 'checks host decoding against protected synthetic memory'),
     'romfs_prompts_test':       ('.venv-py314', None, [], ''),
     'hud_layout_test':          ('.venv-py314', None, [], ''),
-    'release_linux_apprun_test': ('system', None, [], ''),
+    'release_linux_apprun_test': ('system', 'user_site', [], ''),
     'exefs_patches_test':       ('.venv', None, [], ''),
+    'directory_enumeration_check': ('.venv', 'cc', ['--cc', '<cc>'], 'checks production directory enumeration and commit failures'),
     'exefs_plugins_test':       ('.venv', None, [], ''),
     'lift_cache_test':          ('.venv', None, [], ''),
     'ab_summary_test':          ('.venv', None, [], ''),
@@ -83,7 +88,7 @@ TESTS = {
     'mouse_direct_check':       ('.venv', 'cc', ['--cc', '<cc>'], 'compiles its checks with clang'),
     'color_float_check':        ('system', 'cc', ['--cc', '<cc>'], 'compiles color settings conversion with clang'),
     'cheats_vm_check':          ('.venv', 'cc', ['--cc', '<cc>'], 'compiles runtime/cheats.c into a harness with clang'),
-    'present_submit_check':     ('system', 'cc', ['--cc', '<cc>'], 'checks presentation queue submission failures'),
+    'cheats_tab_check':         ('.venv', 'cc', ['--cc', '<cc>'], 'compiles the Cheats tab into a harness with clang'),
     'cursor_art_check':         ('.venv', 'cc', ['--cc', '<cc>'], 'compiles the cursor with zero and pattern stack initialization'),
     'pad_remap_test': ('.venv', 'cc', ['--cc', '<cc>'], 'checks shared gamepad bindings and persistence'),
     'romfs_shapes_check':       ('.venv', 'cc', ['--cc', '<cc>'], 'compiles the production overlay selection helpers'),
@@ -210,6 +215,11 @@ def resolve(needs):
             p = find_embed()
             if p is None: missing.append('no build/py314-embed (tools/make_release.py makes it)')
             else: vals['<embed>'] = str(p)
+        elif need == 'user_site':
+            probe = subprocess.run([interp('system'), '-c', 'import sys; print(sys.flags.isolated)'],
+                                   capture_output=True, text=True, check=True)
+            if probe.stdout.strip() == '1':
+                missing.append('isolated Python ignores user-site packages; use standalone Python for AppRun')
         elif need == 'cc':
             p = find_cc()
             if p is None: missing.append('no clang (MSYS2 UCRT64 on Windows)')

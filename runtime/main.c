@@ -34,6 +34,7 @@
 #include "layout.h"
 #include "loadwin.h"
 #include "platform/platform.h"
+#include "prompts_diamond.h"
 #include "save_profiles.h"
 #include "sha256.h"
 
@@ -162,8 +163,12 @@ static RtConfig cfg;
 const RtConfig *rt_config(void) { return &cfg; }
 
 // ---- runtime services the generated code calls (cpu.h)
-volatile int g_fnprof = 0;   // resolution.c switches it on until the game sets its render size (res_fn_hit)
-void fnprof_hit(uint64_t addr, uint64_t lr, uint64_t x0) { (void)lr, res_fn_hit(addr, x0); }
+volatile int g_fnprof = 0;   // bitmask: FNPROF_RES (resolution.c), FNPROF_DIAMOND (prompts_diamond.c)
+void fnprof_hit(uint64_t addr, uint64_t lr, uint64_t x0) {
+    (void)lr;
+    if (g_fnprof & FNPROF_RES) res_fn_hit(addr, x0);
+    if (g_fnprof & FNPROF_DIAMOND) prompts_diamond_fn_hit(addr, x0);
+}
 
 // cpu.h RT_FPCR_NOTE: diagnostic only, the write itself takes effect as before (runtime/simd.h slow paths).
 void rt_fpcr_rmode(uint64_t fpcr, uint64_t lr) {
@@ -782,6 +787,13 @@ int main(int argc, char **argv) {
     if (power >= 0)
         rt_log("power: %s", power ? "OS power throttling off (EcoQoS, timer resolution in the background)"
                                   : "OS power throttling: the opt-out was refused");
+    if (rt_knob("PROC_TUNE", "1")) {
+        char why[160];
+        int pt = plat_process_tune(why, sizeof why);
+        if (pt >= 0) rt_log("power: %s (TOTK_PROC_TUNE=0 turns it off)", why);
+    } else {
+        rt_log("power: TOTK_PROC_TUNE=0: process tuning off");
+    }
     // Hybrid CPUs: the threads every frame goes through prefer the P-cores (perf_core_thread). TOTK_PCORE=0: off.
     if (rt_knob("PCORE", "1")) {
         char why[160];
@@ -837,7 +849,19 @@ int main(int argc, char **argv) {
         size_t early_n = g_log_early_n < sizeof g_log_early ? g_log_early_n : sizeof g_log_early;
         lw_start(g_log_early, early_n);
     }
+    int profile_unlocked = 0;
+    if (!mode || !strcmp(mode, "--boot") || !strcmp(mode, "--plugin-init")) {
+        // Before playtime, account.uid or save recovery can write the profile. A second startup must not treat a
+        // running game's working copy as an interrupted save. Restart already waited for its previous process above.
+        int busy;
+        if (!plat_profile_lock(cfg.profile, &busy)) {
+            if (busy) rt_fatal("profile is already in use by another TotK process: %s", cfg.profile);
+            profile_unlocked = 1;
+        }
+    }
     log_open(!mode);
+    if (profile_unlocked)
+        rt_log("warning: cannot lock profile %s; continuing without concurrent startup protection", cfg.profile);
     if (huge_text)
         rt_log("text: %.0f MiB of code moved to memory asking for 2 MiB pages; the process has %.0f MiB in such pages "
                "(TOTK_HUGE_TEXT=0 skips it)", huge_text / 1048576.0, huge_pages / 1048576.0);

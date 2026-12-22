@@ -3,6 +3,9 @@
 #include <io.h>
 #include <stdio.h>
 #include <windows.h>
+#include <objbase.h>
+#define DIRECTINPUT_VERSION 0x0800
+#include <dinput.h>
 #include <bcrypt.h>
 #include <pdh.h>
 #include <pdhmsg.h>
@@ -476,6 +479,38 @@ int plat_power_full(void) {
     return SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &s, sizeof s) ? 1 : 0;
 }
 
+// Raises process priority above normal and asks Windows for a soft working-set floor so background apps cannot trim
+// active game pages out to disk (35-150 ms hitches on 8-16 GiB PCs). Hard limits stay off so the OS can still
+// reclaim under genuine memory pressure. Skipped on Wine.
+int plat_process_tune(char *why, size_t n) {
+    if (plat_is_wine()) {
+        snprintf(why, n, "Wine: process tuning skipped");
+        return 0;
+    }
+    HANDLE proc = GetCurrentProcess();
+    int prio_ok = SetPriorityClass(proc, ABOVE_NORMAL_PRIORITY_CLASS) != 0;
+    MEMORYSTATUSEX ms = {.dwLength = sizeof ms};
+    int ws_ok = 0;
+    unsigned long long min_mib = 0;
+    if (GlobalMemoryStatusEx(&ms) && ms.ullTotalPhys >= (4ull << 30)) {
+        SIZE_T min_ws = (SIZE_T)(ms.ullTotalPhys / 4);
+        if (min_ws > (4ull << 30)) min_ws = (4ull << 30);
+        SIZE_T max_ws = (SIZE_T)(ms.ullTotalPhys / 2);
+        if (max_ws > (8ull << 30)) max_ws = (8ull << 30);
+        if (max_ws <= min_ws) max_ws = min_ws + (256ull << 20);
+        ws_ok = SetProcessWorkingSetSizeEx(proc, min_ws, max_ws,
+                                           QUOTA_LIMITS_HARDWS_MIN_DISABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE) != 0;
+        if (ws_ok) min_mib = (unsigned long long)(min_ws >> 20);
+    }
+    if (ws_ok)
+        snprintf(why, n, "priority %s, working-set soft floor %llu MiB",
+                 prio_ok ? "above normal" : "unchanged (refused)", min_mib);
+    else
+        snprintf(why, n, "priority %s, working-set soft floor refused",
+                 prio_ok ? "above normal" : "unchanged (refused)");
+    return prio_ok || ws_ok ? 1 : 0;
+}
+
 static PlatScale qpc_ns;   // set before main, so no thread reads it half written
 
 __attribute__((constructor)) static void qpc_ns_init(void) { qpc_ns = plat_scale(1000000000u, qpc_freq()); }
@@ -581,6 +616,29 @@ void plat_file_mkdir_p(const char *path) {
         }
     }
     CreateDirectoryW(tmp, NULL);
+}
+
+PlatProfileLock *plat_profile_lock(const char *dir, int *busy) {
+    *busy = 0;
+    if (!dir || !*dir) return NULL;
+    char path[WPATH];
+    wchar_t w[WPATH];
+    int n = snprintf(path, sizeof path, "%s/.totk.lock", dir);
+    if (n < 0 || n >= (int)sizeof path || !widen(path, w, WPATH)) return NULL;
+    plat_file_mkdir_p(dir);
+    HANDLE h = CreateFileW(w, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                           OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return NULL;
+    // Near INT64_MAX, beyond both EOF and the ranges of ordinary buffered reads of this empty file, so copying or
+    // hashing a live profile still works. No delete sharing:
+    // every contender must open this same file, including through a directory junction or an alternate path spelling.
+    OVERLAPPED at = {.Offset = 0xfffffffeu, .OffsetHigh = 0x7fffffffu};
+    if (!LockFileEx(h, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &at)) {
+        *busy = GetLastError() == ERROR_LOCK_VIOLATION;
+        CloseHandle(h);
+        return NULL;
+    }
+    return (PlatProfileLock *)h;
 }
 
 uint8_t *plat_file_read(const char *path, uint64_t *size) {
@@ -759,14 +817,17 @@ int plat_mem_watch(uint64_t addr, uint64_t n, int on) { (void)addr, (void)n, (vo
 
 // Adapted from LAS Recomp runtime/platform/windows.c:40-63 @ da35b83 (MIT, Copyright (c) 2026 Peiikai): GetWriteWatch
 // with the reset flag.
-uint64_t plat_mem_written(uint64_t addr, uint64_t n, uint64_t *pages, uint64_t max, int reset) {
+uint64_t plat_mem_written(uint64_t addr, uint64_t n, uint64_t *pages, uint64_t max, int reset, int *complete) {
+    if (complete) *complete = 1;
     if (!max || !n) return 0;
     ULONG_PTR got = (ULONG_PTR)max;
     DWORD gran;
     _Static_assert(sizeof(PVOID) == sizeof(uint64_t), "page addresses are written straight into a uint64_t array");
     if (GetWriteWatch(reset ? WRITE_WATCH_FLAG_RESET : 0, (void *)(uintptr_t)addr, (SIZE_T)n, (PVOID *)pages, &got,
-                      &gran))
+                      &gran)) {
+        if (complete) *complete = 0;
         return UINT64_MAX;
+    }
     return got;
 }
 
@@ -1034,12 +1095,15 @@ int plat_screen_size(int *w, int *h) {
 }
 
 int plat_mem_readable(uint64_t addr, uint64_t n) {
-    for (uint64_t a = addr, end = addr + n; a < end || a == addr;) {
+    uint64_t end = addr + (n ? n : 1);
+    if (end < addr) return 0;   // a range past the top of the address space (a -1 pointer)
+    for (uint64_t a = addr; a < end;) {
         MEMORY_BASIC_INFORMATION mbi;
         if (!VirtualQuery((void *)(uintptr_t)a, &mbi, sizeof mbi) || mbi.State != MEM_COMMIT) return 0;
         if (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) return 0;
-        a = (uint64_t)(uintptr_t)mbi.BaseAddress + mbi.RegionSize;
-        if (a >= end) return 1;
+        uint64_t next = (uint64_t)(uintptr_t)mbi.BaseAddress + mbi.RegionSize;
+        if (next <= a || next >= end) return 1;
+        a = next;
     }
     return 1;
 }
@@ -1491,15 +1555,25 @@ int plat_fs_list(const char *dir, int (*cb)(const char *name, int kind, uint64_t
     WIN32_FIND_DATAW fd;
     HANDLE h = FindFirstFileW(pat, &fd);
     if (h == INVALID_HANDLE_VALUE) return fs_err(GetLastError());
-    do {
-        if (!wcscmp(fd.cFileName, L".") || !wcscmp(fd.cFileName, L"..")) continue;
-        char name[1024];
-        if (!WideCharToMultiByte(CP_UTF8, 0, fd.cFileName, -1, name, sizeof name, NULL, NULL)) continue;
-        int kind = fs_kind_of(&fd);
-        if (!cb(name, kind, (uint64_t)fd.nFileSizeHigh << 32 | fd.nFileSizeLow, ctx)) break;
-    } while (FindNextFileW(h, &fd));
+    int result = PLAT_FS_OK;
+    for (;;) {
+        if (wcscmp(fd.cFileName, L".") && wcscmp(fd.cFileName, L"..")) {
+            char name[1024];
+            if (!WideCharToMultiByte(CP_UTF8, 0, fd.cFileName, -1, name, sizeof name, NULL, NULL)) {
+                result = PLAT_FS_ERROR;
+                break;
+            }
+            int kind = fs_kind_of(&fd);
+            if (!cb(name, kind, (uint64_t)fd.nFileSizeHigh << 32 | fd.nFileSizeLow, ctx)) break;
+        }
+        if (!FindNextFileW(h, &fd)) {
+            DWORD error = GetLastError();
+            if (error != ERROR_NO_MORE_FILES) result = fs_err(error);
+            break;
+        }
+    }
     FindClose(h);
-    return PLAT_FS_OK;
+    return result;
 }
 
 static PlatFile *fs_open(const char *path, DWORD access, DWORD share, DWORD how, int *err) {
@@ -2147,4 +2221,22 @@ int plat_restart_wait(uint32_t timeout_ms) {
     int r = process_created(h) != created ? 0 : WaitForSingleObject(h, timeout_ms) == WAIT_OBJECT_0 ? 1 : -1;
     CloseHandle(h);
     return r;
+}
+
+// Probes whether DirectInput 8 can be instantiated and initialized. On Windows systems where DirectInput COM
+// registration is broken or stripped, input.c disables SDL's DirectInput backend so controllers use XInput instead.
+int plat_directinput_works(void) {
+    static const GUID clsid = {0x25E609E4, 0xB259, 0x11CF, {0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00}};
+    static const GUID iid = {0xBF798031, 0x483A, 0x4DA2, {0xAA, 0x99, 0x5D, 0x64, 0xED, 0x36, 0x97, 0x00}};
+    HRESULT co = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    IDirectInput8W *di = NULL;
+    HRESULT hr = CoCreateInstance(&clsid, NULL, CLSCTX_INPROC_SERVER, &iid, (void **)&di);
+    int ok = 0;
+    if (SUCCEEDED(hr) && di) {
+        hr = di->lpVtbl->Initialize(di, GetModuleHandleW(NULL), DIRECTINPUT_VERSION);
+        di->lpVtbl->Release(di);
+        ok = SUCCEEDED(hr);
+    }
+    if (SUCCEEDED(co)) CoUninitialize();
+    return ok;
 }

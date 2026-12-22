@@ -108,6 +108,9 @@ uint64_t plat_counter(void);              // the OS's raw monotonic counter (QPC
 uint64_t plat_counter_hz(void);
 void plat_timer_1ms(void);                // asks the OS for timed waits accurate to 1 ms or better (call before threads)
 int plat_power_full(void);                // opts the process out of OS power throttling: 1 done, 0 refused, -1 no such thing
+// Raises process priority (ABOVE_NORMAL) and sets a soft working-set floor on Windows to resist background trimming:
+// 1 if either succeeded, 0 skipped/refused, -1 no such thing (Linux). why gets a short summary.
+int plat_process_tune(char *why, size_t n);
 // Hybrid CPUs: finds the performance-core logical processors the process may use, once, before any thread asks; returns
 // their count (0: none to prefer, why says which case). plat_thread_perf_core: the calling thread prefers them; 1 done,
 // 0 refused, -1 nothing selected.
@@ -228,7 +231,7 @@ int plat_mem_protect(uint64_t addr, uint64_t n, int prot); // committed pages on
 int plat_mem_state(uint64_t addr, uint64_t limit, uint64_t *end);
 // The pages of a watched reservation written since the last reset, up to max page addresses into pages, in address
 // order; reset: those reported start over as unwritten. UINT64_MAX when writes to the range are not tracked.
-uint64_t plat_mem_written(uint64_t addr, uint64_t n, uint64_t *pages, uint64_t max, int reset);
+uint64_t plat_mem_written(uint64_t addr, uint64_t n, uint64_t *pages, uint64_t max, int reset, int *complete);
 // The write watch on parts of a watched reservation only. plat_mem_watch_ranges takes the watch off the whole
 // reservation [addr, addr+n); plat_mem_watch then puts it on a page range (on 1: writes after the call are reported) or
 // takes it off (on 0: writes cost nothing and no query reports them). 0 when the platform cannot (nothing changes).
@@ -278,7 +281,7 @@ void plat_crash_hook(void (*fn)(const PlatCrash *c));
 uintptr_t plat_code_start(uintptr_t pc);   // start of the function in this executable holding pc; 0 unknown (Linux)
 int plat_mem_read(uint64_t addr, void *out, size_t n);    // copies n bytes, 0 instead of faulting on unmapped memory
 int plat_screen_size(int *w, int *h);                    // the primary display's current mode in pixels; 0 unknown
-int plat_mem_readable(uint64_t addr, uint64_t n);         // every page of [addr, addr + n) can be read; no fault
+int plat_mem_readable(uint64_t addr, uint64_t n);         // every page of [addr, addr + n) can be read; no fault; 0 on wraparound
 void *plat_aligned_alloc(size_t size, size_t align);      // free with plat_aligned_free; NULL on failure
 void plat_aligned_free(void *p);
 
@@ -314,6 +317,11 @@ int plat_dir_exists(const char *path);                    // 1 for a directory
 // path made absolute against the working directory (not resolved further); 0 when it does not fit cap.
 int plat_full_path(const char *path, char *out, size_t cap);
 void plat_file_mkdir_p(const char *path);                 // creates every missing directory of path, itself included
+// Creates dir if needed and exclusively locks its persistent .totk.lock file. Hold the returned OS handle until
+// process exit; it is not inherited by child processes. NULL on failure; *busy is 1 only for lock contention.
+// Never delete the file: its existence does not mean a process is running, and deleting it defeats exclusion.
+typedef struct PlatProfileLock PlatProfileLock;
+PlatProfileLock *plat_profile_lock(const char *dir, int *busy);
 // Whole file into a malloc'd buffer with a NUL after the last byte; NULL when missing, empty or over 1 GiB.
 uint8_t *plat_file_read(const char *path, uint64_t *size);
 int plat_file_write(const char *path, const void *data, size_t n);   // create or truncate; 1 when all n bytes landed
@@ -380,7 +388,8 @@ void plat_fs_sync_dir(const char *path);                  // a directory's entri
 // it, else the programs holding a file under it ("explorer.exe 1234, ..."), else an empty string. Windows refuses to
 // rename a directory with any file open under it; elsewhere out is always empty.
 void plat_fs_busy_reason(const char *dir, char *out, size_t cap);
-// cb(name, kind, size, ctx) for each entry of dir but "." and ".."; cb returns 0 to stop. The listing's error.
+// cb(name, kind, size, ctx) for each entry of dir but "." and ".."; cb returns 0 to stop successfully.
+// Returns the listing's error; entries already delivered before a failure are only a partial listing.
 int plat_fs_list(const char *dir, int (*cb)(const char *name, int kind, uint64_t size, void *ctx), void *ctx);
 // The free bytes this process may use and the total bytes of the volume holding path. 0 on failure.
 int plat_fs_space(const char *path, uint64_t *free_bytes, uint64_t *total_bytes);
@@ -440,6 +449,9 @@ int plat_font_path(const char *lang, char *out, size_t cap);
 // The operating system and its build ("Windows 10.0.28000") into out; 0 when unknown.
 int plat_os_version(char *out, size_t cap);
 int plat_is_wine(void);                                   // 1 when the Windows build runs under Wine; 0 elsewhere
+#ifdef _WIN32
+int plat_directinput_works(void);                         // 1 when DirectInput 8 COM creation and initialization succeed
+#endif
 // The file the process's stderr (the log) goes to, as a UTF-8 path; 0 when stderr is not a file (a console, a pipe).
 int plat_stderr_path(char *out, size_t cap);
 

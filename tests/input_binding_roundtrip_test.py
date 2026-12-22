@@ -58,6 +58,7 @@ int cfg_reset(const char *const *names, int n) {
     return changed;
 }
 void rt_log(const char *fmt, ...) { (void)fmt; }
+const int rt_game_version = 143;   // input_map.c reads it for the live prompts
 static void opt_save_soon(void) { saves++; }
 '''
 

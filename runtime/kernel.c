@@ -474,7 +474,7 @@ static void ap_init(void) {
         g_ap_first_ns = (uint64_t)(us < 10 ? 10 : us > 1000 ? 1000 : us) * 1000;
     }
     g_host_cp = cfg_bool("TOTK_HOST_CHECKPOINT");
-    if (g_ap) {
+    if (g_ap_int) {
         RtModule m[16];
         int n = rt_linked_modules(m, 16);
         uintptr_t lo = UINTPTR_MAX, hi = 0;
@@ -489,9 +489,9 @@ static void ap_init(void) {
         int bad = !n || lo >= hi;
         for (unsigned i = 0; i < sizeof host / sizeof *host; i++) bad |= host[i] >= lo && host[i] <= hi;
         if (bad) {
-            rt_log("kernel: asynchronous preemption off: the lifted code range %#llx-%#llx holds host code",
+            rt_log("kernel: asynchronous preemption of virtual cores off: the lifted code range %#llx-%#llx holds host code",
                    (unsigned long long)lo, (unsigned long long)hi);
-            g_ap = 0;
+            g_ap_int = 0;
         } else {
             g_gen_lo = lo;
             g_gen_hi = hi;
@@ -952,13 +952,13 @@ void kern_core_diag_frame(uint64_t frame, uint64_t interval_ns) {
                fr[0] / 1e6, fr[1] / 1e6, fr[2] / 1e6, fr[3] / 1e6);
     if (!rep) return;
     char s[1024];
-    int o = 0;
+    size_t o = 0;
     for (int c = 0; c < DG_N; c++) {
-        o += snprintf(s + o, sizeof s - o, "%s %.3f ms/frame %llu waits [", dg_name[c], w.ns[c] / 60e6,
+        if (o < sizeof s) o += snprintf(s + o, sizeof s - o, "%s %.3f ms/frame %llu waits [", dg_name[c], w.ns[c] / 60e6,
                       (unsigned long long)w.n[c]);
         for (int b = 0; b < DG_NB; b++)
-            o += snprintf(s + o, sizeof s - o, "%s%llu", b ? " " : "", (unsigned long long)w.hist[c][b]);
-        o += snprintf(s + o, sizeof s - o, "]%s", c < DG_N - 1 ? "; " : "");
+            if (o < sizeof s) o += snprintf(s + o, sizeof s - o, "%s%llu", b ? " " : "", (unsigned long long)w.hist[c][b]);
+        if (o < sizeof s) o += snprintf(s + o, sizeof s - o, "]%s", c < DG_N - 1 ? "; " : "");
     }
     rt_log("core-diag: frames %llu-%llu: %s; long frames %llu (game wait > 1 ms in %llu); SVC 0x36 %llu (flag set %llu)",
            (unsigned long long)frame - 59, (unsigned long long)frame, s, (unsigned long long)w.long_frames,
@@ -969,7 +969,7 @@ void kern_core_diag_frame(uint64_t frame, uint64_t interval_ns) {
         for (int i = 0; i < DG_OWN; i++)
             if (w.own[i].ns && (bi < 0 || w.own[i].ns > w.own[bi].ns)) bi = i;
         if (bi < 0) break;
-        o += snprintf(s + o, sizeof s - o, " %#x p%d %s %.3f;", w.own[bi].h, w.own[bi].prio, dg_name[w.own[bi].cls],
+        if (o < sizeof s) o += snprintf(s + o, sizeof s - o, " %#x p%d %s %.3f;", w.own[bi].h, w.own[bi].prio, dg_name[w.own[bi].cls],
                       w.own[bi].ns / 60e6);
         w.own[bi].ns = 0;
     }
@@ -1254,9 +1254,9 @@ static int checkpoint(void) {
 void kern_checkpoint(void) { checkpoint(); }
 
 // kern_ap_stub, on the interrupted owner: where to jump back to, then the core given up as at a checkpoint.
-uint64_t kern_ap_rip(void) { return tcur->ap_rip; }
+__attribute__((used)) uint64_t kern_ap_rip(void) { return tcur->ap_rip; }
 
-void kern_ap_yield(void) {
+__attribute__((used)) void kern_ap_yield(void) {
     RtThread *t = tcur;
     lock();
     t->ap_pending = 0;
@@ -2389,11 +2389,20 @@ struct Fiber {
 static Fiber *g_fibers[FIBER_MAX];
 static PlatMutex g_fiber_lock = PLAT_MUTEX_INIT;
 
-static Fiber *fiber_find(uint64_t addr) {
-    Fiber *f = NULL;
+// The table lock protects lookup and lifetime until the target has been claimed.
+// fiber_resumed releases the claim only after the host switch has completed.
+static Fiber *fiber_find_locked(uint64_t addr) {
+    for (int i = 0; i < FIBER_MAX; i++)
+        if (g_fibers[i] && g_fibers[i]->addr == addr) return g_fibers[i];
+    return NULL;
+}
+
+static Fiber *fiber_claim(uint64_t addr) {
     plat_mutex_lock_shared(&g_fiber_lock);
-    for (int i = 0; i < FIBER_MAX && !f; i++)
-        if (g_fibers[i] && g_fibers[i]->addr == addr) f = g_fibers[i];
+    Fiber *f = fiber_find_locked(addr);
+    int idle = 0;
+    if (f && !__atomic_compare_exchange_n(&f->running, &idle, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        rt_fatal("SwitchToFiber(%#llx): the fiber is running", (unsigned long long)addr);
     plat_mutex_unlock_shared(&g_fiber_lock);
     return f;
 }
@@ -2419,7 +2428,7 @@ static void fiber_main(void *p) {
     uint64_t next = rt_call(c, f->func, 1, f->arg);
     f->state = F_DONE;
     Fiber *n = NULL;
-    if (next && !(n = fiber_find(next)))
+    if (next && !(n = fiber_claim(next)))
         rt_fatal("fiber %#llx returned %#llx, which is not an initialized fiber", (unsigned long long)f->addr,
                  (unsigned long long)next);
     fiber_switch_to(tcur, c, n);   // NULL: back to the thread's own context
@@ -2434,9 +2443,6 @@ static void fiber_switch_to(RtThread *t, const Cpu *from, Fiber *to) {
     Cpu *dst = to ? to->cpu : t->cpu;
     if (to) {
         if (to->state == F_DONE) rt_fatal("SwitchToFiber(%#llx): the fiber has finished", (unsigned long long)to->addr);
-        int idle = 0;
-        if (!__atomic_compare_exchange_n(&to->running, &idle, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
-            rt_fatal("SwitchToFiber(%#llx): the fiber is running", (unsigned long long)to->addr);
         if (to->state == F_NEW) {
             dst->sp = (to->stack + to->size) & ~15ull;
             to->state = F_STARTED;
@@ -2461,19 +2467,18 @@ static void fiber_switch_to(RtThread *t, const Cpu *from, Fiber *to) {
 // InitializeFiber(x0 FiberType*, x1 function, x2 argument, x3 stack, x4 stack size, w5 flags)
 void kern_fiber_initialize(Cpu *c) {
     uint64_t addr = c->x[0];
-    Fiber *f = fiber_find(addr);
-    if (f && f->running) rt_fatal("InitializeFiber(%#llx): the fiber is running", (unsigned long long)addr);
+    plat_mutex_lock(&g_fiber_lock);
+    Fiber *f = fiber_find_locked(addr);
+    if (f && __atomic_load_n(&f->running, __ATOMIC_ACQUIRE)) rt_fatal("InitializeFiber(%#llx): the fiber is running", (unsigned long long)addr);
     if (!f) {
         f = calloc(1, sizeof *f);
         Cpu *fc = plat_aligned_alloc(sizeof(Cpu), 64);
         if (!f || !fc) rt_fatal("kernel: fiber allocation");
         f->cpu = fc;
-        plat_mutex_lock(&g_fiber_lock);
         int i = 0;
         while (i < FIBER_MAX && g_fibers[i]) i++;
         if (i == FIBER_MAX) rt_fatal("kernel: more than %d fibers", FIBER_MAX);
         g_fibers[i] = f;
-        plat_mutex_unlock(&g_fiber_lock);
     } else if (f->host) {
         plat_fiber_free(f->host);
     }
@@ -2489,6 +2494,7 @@ void kern_fiber_initialize(Cpu *c) {
     f->running = 0;
     f->host = plat_fiber_new(HOST_STACK, fiber_main, f);
     if (!f->host) rt_fatal("kernel: cannot create a host fiber");
+    plat_mutex_unlock(&g_fiber_lock);
 }
 
 // FinalizeFiber(x0 FiberType*)
@@ -2499,11 +2505,12 @@ void kern_fiber_finalize(Cpu *c) {
     for (int i = 0; i < FIBER_MAX && !f; i++)
         if (g_fibers[i] && g_fibers[i]->addr == addr) {
             f = g_fibers[i];
+            if (__atomic_load_n(&f->running, __ATOMIC_ACQUIRE))
+                rt_fatal("FinalizeFiber(%#llx): the fiber is running", (unsigned long long)addr);
             g_fibers[i] = NULL;
         }
     plat_mutex_unlock(&g_fiber_lock);
     if (!f) rt_fatal("FinalizeFiber(%#llx): not an initialized fiber", (unsigned long long)addr);
-    if (f->running) rt_fatal("FinalizeFiber(%#llx): the fiber is running", (unsigned long long)addr);
     plat_fiber_free(f->host);
     plat_aligned_free(f->cpu);
     free(f);
@@ -2513,9 +2520,9 @@ void kern_fiber_finalize(Cpu *c) {
 void kern_fiber_switch(Cpu *c) {
     RtThread *t = tcur;
     if (!t) rt_fatal("SwitchToFiber on a host thread");
-    Fiber *to = fiber_find(c->x[0]);
+    if (t->fiber && t->fiber->addr == c->x[0]) return;
+    Fiber *to = fiber_claim(c->x[0]);
     if (!to) rt_fatal("SwitchToFiber(%#llx): not an initialized fiber", (unsigned long long)c->x[0]);
-    if (to == t->fiber) return;
     fiber_switch_to(t, c, to);
 }
 
