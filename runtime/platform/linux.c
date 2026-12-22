@@ -542,6 +542,11 @@ void plat_timer_1ms(void) { prctl(PR_SET_TIMERSLACK, 1000ul, 0, 0, 0); }
 
 int plat_power_full(void) { return -1; }
 
+int plat_process_tune(char *why, size_t n) {
+    (void)why, (void)n;
+    return -1;
+}
+
 int plat_perf_core_setup(char *why, size_t n) {
     snprintf(why, n, "not done on Linux");
     return 0;
@@ -1053,9 +1058,13 @@ int plat_mem_watch(uint64_t addr, uint64_t n, int on) {
     return !ioctl(ww_fd, UFFDIO_WRITEPROTECT, &wp);
 }
 
-uint64_t plat_mem_written(uint64_t addr, uint64_t n, uint64_t *pages, uint64_t max, int reset) {
+uint64_t plat_mem_written(uint64_t addr, uint64_t n, uint64_t *pages, uint64_t max, int reset, int *complete) {
+    if (complete) *complete = 1;
     if (!max || !n) return 0;
-    if (ww_fd < 0) return UINT64_MAX;
+    if (ww_fd < 0) {
+        if (complete) *complete = 0;
+        return UINT64_MAX;
+    }
     int check = __atomic_load_n(&ww_ranges, __ATOMIC_RELAXED) ? 0 : PM_SCAN_CHECK_WPASYNC;
     struct page_region r[256];
     uint64_t got = 0;
@@ -1072,7 +1081,10 @@ uint64_t plat_mem_written(uint64_t addr, uint64_t n, uint64_t *pages, uint64_t m
                                   .category_anyof_mask = PAGE_IS_PRESENT | PAGE_IS_SWAPPED,
                                   .return_mask = PAGE_IS_WRITTEN};
         long k = ioctl(pm_fd, PAGEMAP_SCAN, &arg);
-        if (k < 0) return UINT64_MAX;
+        if (k < 0) {   // earlier chunks already reset their pages' bits: hand those pages back, do not lose them
+            if (complete) *complete = 0;
+            return got ? got : UINT64_MAX;
+        }
         for (long i = 0; i < k; i++)
             for (uint64_t p = r[i].start; p < r[i].end && got < max; p += PG) pages[got++] = p;
         if (arg.walk_end <= at) break;
@@ -1175,8 +1187,9 @@ int plat_screen_size(int *w, int *h) {
 }
 
 int plat_mem_readable(uint64_t addr, uint64_t n) {
-    uint8_t b;
     uint64_t end = addr + (n ? n : 1);
+    if (end < addr) return 0;   // a range past the top of the address space (a -1 pointer)
+    uint8_t b;
     for (uint64_t a = addr; a < end; a = (a | 4095) + 1)
         if (!plat_mem_read(a, &b, 1)) return 0;
     return 1;

@@ -34,6 +34,7 @@
 #include "layout.h"
 #include "loadwin.h"
 #include "platform/platform.h"
+#include "prompts_diamond.h"
 #include "save_profiles.h"
 #include "sha256.h"
 
@@ -162,8 +163,12 @@ static RtConfig cfg;
 const RtConfig *rt_config(void) { return &cfg; }
 
 // ---- runtime services the generated code calls (cpu.h)
-volatile int g_fnprof = 0;   // resolution.c switches it on until the game sets its render size (res_fn_hit)
-void fnprof_hit(uint64_t addr, uint64_t lr, uint64_t x0) { (void)lr, res_fn_hit(addr, x0); }
+volatile int g_fnprof = 0;   // bitmask: FNPROF_RES (resolution.c), FNPROF_DIAMOND (prompts_diamond.c)
+void fnprof_hit(uint64_t addr, uint64_t lr, uint64_t x0) {
+    (void)lr;
+    if (g_fnprof & FNPROF_RES) res_fn_hit(addr, x0);
+    if (g_fnprof & FNPROF_DIAMOND) prompts_diamond_fn_hit(addr, x0);
+}
 
 // cpu.h RT_FPCR_NOTE: diagnostic only, the write itself takes effect as before (runtime/simd.h slow paths).
 void rt_fpcr_rmode(uint64_t fpcr, uint64_t lr) {
@@ -782,6 +787,13 @@ int main(int argc, char **argv) {
     if (power >= 0)
         rt_log("power: %s", power ? "OS power throttling off (EcoQoS, timer resolution in the background)"
                                   : "OS power throttling: the opt-out was refused");
+    if (rt_knob("PROC_TUNE", "1")) {
+        char why[160];
+        int pt = plat_process_tune(why, sizeof why);
+        if (pt >= 0) rt_log("power: %s (TOTK_PROC_TUNE=0 turns it off)", why);
+    } else {
+        rt_log("power: TOTK_PROC_TUNE=0: process tuning off");
+    }
     // Hybrid CPUs: the threads every frame goes through prefer the P-cores (perf_core_thread). TOTK_PCORE=0: off.
     if (rt_knob("PCORE", "1")) {
         char why[160];
