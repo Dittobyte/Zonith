@@ -225,6 +225,11 @@ Grep-level look on 2026-10-22, statuses updated 2026-10-26; "saw" is what the gr
     by-region barrier before each run whose bounds meet an earlier piece's. **Fixed with the feedback-loop layout.**
     Without it (`TOTK_FEEDBACK` restarts the pass instead) nothing is split, and the pieces of one draw stay
     unordered: **open** on such GPUs.
+    A barrier orders draws, not the triangles of one draw. The soft materials (shrine floors, ground and rock detail)
+    fade by the distance between their depth and the R32F linear depth at the same pixel, which they also write. Where
+    two triangles of such a draw overlap, the front one could read what the back one had just written, and dark 4x4 to
+    8x8 px blocks flickered on shrine floors. `depth_first` records such a draw twice, its depth alone and then all of
+    it where the depth is equal (`TOTK_FEEDBACK_DEPTH_FIRST`). **Fixed.**
 11. **Border colours.** `vk_texture.c` `make_sampler`: custom colour only with `customBorderColorWithoutFormat`, else transparent
     black; integer formats use the float path. Confirm the RX 9070 reports the feature (grass map needs 0.5).
     **OK if supported.**

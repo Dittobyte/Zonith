@@ -248,7 +248,7 @@ def between(src: str, start: str, end: str) -> str:
 def extract_sources():
     fs_src = (ROOT / 'runtime/fs_host.c').read_text(encoding='utf-8')
     fs_dir = between(fs_src, '// ---- host directories', '// ---- save transactions')
-    fs_tx_combined = between(fs_src, 'static char tx_root[1100]', '    if (exists(work_root)) {') + '    return;\n}\n'
+    fs_tx_combined = between(fs_src, 'static char tx_root[1100]', 'static void work_create(')
 
     if os.name == 'nt':
         w_src = (ROOT / 'runtime/platform/win32.c').read_text(encoding='utf-8')

@@ -51,7 +51,7 @@ typedef struct Event { int signaled, refs; } Event;
 typedef struct Fiber Fiber;
 
 struct RtThread {
-    int preempt;               // first member: rt_dispatch reads it (host.h kern_preempt_pending)
+    int preempt;               // first member: the pending check in cpu.h reads it
     int host_depth;            // second member: host calls and SVCs in progress, while kern_host_track (host.h)
     uint32_t handle;
     uint64_t id;
@@ -114,7 +114,7 @@ struct RtThread {
 static PlatMutex G = PLAT_MUTEX_INIT;
 static struct { int type; void *obj; } g_h[MAX_H];
 static _Thread_local RtThread *tcur;
-_Static_assert(offsetof(RtThread, preempt) == 0, "host.h kern_preempt_pending reads the first int");
+_Static_assert(offsetof(RtThread, preempt) == 0, "cpu.h kern_preempt_pending reads the first int");
 _Static_assert(offsetof(RtThread, host_depth) == sizeof(int), "host.h kern_host_depth reads the second int");
 static RtThread *g_all, *g_wait, *g_main;
 static uint64_t g_next_id = 0x51, g_wseq, g_created;
@@ -447,6 +447,7 @@ static int core_allowed(const RtThread *t, int c) { return (int)((t->mask >> c) 
 // indirect call, instead of running on until one or until a waiter interrupts it.
 static uint64_t g_ap_first_ns = AP_FIRST_NS;
 static int g_host_cp;
+int kern_loop_poll_enabled;   // written once at startup, read on selected compute loop back-edges
 static uint64_t g_hcp_taken;   // cores given up at a host call or SVC return (atomic)
 static int checkpoint(void);
 static int g_ap = -1, g_ap_int;   // g_ap_int: interrupt owners (TOTK_ASYNC_PREEMPT=2: inheritance and disable only)
@@ -485,7 +486,7 @@ static void ap_init(void) {
                 if (f > hi) hi = f;
             }
         const uintptr_t host[] = {(uintptr_t)kern_ap_stub, (uintptr_t)kern_checkpoint, (uintptr_t)rt_svc,
-                                  (uintptr_t)rt_dispatch, (uintptr_t)rt_call};
+                                  (uintptr_t)rt_dispatch, (uintptr_t)rt_call, (uintptr_t)kern_loop_checkpoint};
         int bad = !n || lo >= hi;
         for (unsigned i = 0; i < sizeof host / sizeof *host; i++) bad |= host[i] >= lo && host[i] <= hi;
         if (bad) {
@@ -499,6 +500,8 @@ static void ap_init(void) {
         }
     }
     if (g_ap && g_host_cp) kern_host_track = 1;
+    kern_loop_poll_enabled = g_cores_on && g_ap_int && cfg_bool("TOTK_LOOP_CHECKPOINT");
+    if (kern_loop_poll_enabled) rt_log("kernel: preemption checks in long compute loops on (TOTK_LOOP_CHECKPOINT)");
     rt_log("kernel: asynchronous preemption of virtual cores %s (first after %llu us, TOTK_AP_FIRST_US), priority "
            "inheritance and preemption disable %s%s; preempt requests honoured at host call returns %s "
            "(TOTK_HOST_CHECKPOINT); lifted code exe+%#llx-exe+%#llx",
@@ -1233,6 +1236,7 @@ static int checkpoint(void) {
         t->dg_lr = t->cur->x[30];
     }
     int better = t->cur_core >= 0 && core_better_waiter(t, t->cur_core);
+    int gave = 0;
     if (better && ap_disabled(t)) {   // preemption disabled: the switch comes at SVC 0x36
         ap_tlr(t)[1] = 1;
         t->preempt = 0;
@@ -1240,6 +1244,7 @@ static int checkpoint(void) {
     } else if (better) {
         core_put(t);   // clears preempt (after the sched trace reads it)
         core_take(t);
+        gave = 1;
     } else {
         t->preempt = 0;
         t->pre_since = 0;
@@ -1248,10 +1253,18 @@ static int checkpoint(void) {
         g_pre_stale++;
     }
     unlock();
-    return better;
+    return gave;
 }
 
 void kern_checkpoint(void) { checkpoint(); }
+
+// A long loop can hold a core across several waits by the main thread. Take a pending request here
+// under the same rules as an indirect call, outside nested host work. The checkpoint rechecks the waiter
+// and honours the guest's preemption disable while holding the kernel lock.
+void kern_loop_checkpoint(void *thread) {
+    RtThread *t = tcur;
+    if (t && thread == t && !__atomic_load_n(&t->host_depth, __ATOMIC_RELAXED)) checkpoint();
+}
 
 // kern_ap_stub, on the interrupted owner: where to jump back to, then the core given up as at a checkpoint.
 __attribute__((used)) uint64_t kern_ap_rip(void) { return tcur->ap_rip; }
@@ -1528,8 +1541,11 @@ void kern_sched_report(uint64_t frame) {
         Row *r = &rows[i];
         char d[128], s[256];
         int o = 0;
-        for (int k = S_RUN; k < S_N; k++)
-            o += snprintf(s + o, sizeof s - o, " %s %.0f%%", s_name[k], 100.0 * r->ns[k] / span);
+        for (int k = S_RUN; k < S_N; k++) {
+            int w = snprintf(s + o, sizeof s - (size_t)o, " %s %.0f%%", s_name[k], 100.0 * r->ns[k] / span);
+            if (w < 0 || (size_t)w >= sizeof s - (size_t)o) { o = (int)sizeof s - 1; break; }
+            o += w;
+        }
         ldr_describe(r->entry, d, sizeof d);
         rt_log("sched: %s%#x p%d m%llx%s cpu %.0f%% blocks %llu preempted %llu (%s)", r->render ? "render " : "",
                r->h, r->prio, (unsigned long long)r->mask, s, 100.0 * r->cpu / span, (unsigned long long)r->nblk,
@@ -1637,6 +1653,9 @@ static void thr_link(RtThread *t) {   // holding G
 }
 
 static void thr_free(RtThread *t) {   // holding G; t has exited and its handle is closed
+    // Walk g_all (not only g_core_wait): core_grant() unlinks a waiter without clearing w->target before dg_done() reads it.
+    for (RtThread *w = g_all; w; w = w->all)
+        if (w->target == t) w->target = NULL;
     for (RtThread **p = &g_all; *p; p = &(*p)->all)
         if (*p == t) {
             *p = t->all;
