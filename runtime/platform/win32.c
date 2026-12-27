@@ -354,7 +354,7 @@ uint32_t plat_cpu_usable(void) {
 // mask, except that processors the system reserves for itself are left out instead of failing. Nothing is selected
 // on a CPU with one efficiency class, or when the affinity already leaves only P-cores or only E-cores. LAS Recomp
 // does the same for its game, render and vsync threads (runtime/platform/windows.c plat_thread_perf_core).
-// Nothing is selected either below PC_MIN_CORES physical P-cores (an i5-1235U or Core 3 100U has 2): the five bound
+// Nothing is selected either below PC_MIN_CORES physical P-cores (an i5-1235U or Core 3 100U has 2): the six bound
 // threads (perf_core_thread) and a spinning recorder would crowd two cores and their hyperthreads while the E-cores
 // stay idle, which can be slower than letting the scheduler place them.
 #define PC_MIN_CORES 4
@@ -1771,6 +1771,16 @@ int plat_open_folder(const char *path) {
     DWORD a = GetFileAttributesW(w);
     if (a == INVALID_FILE_ATTRIBUTES || !(a & FILE_ATTRIBUTE_DIRECTORY)) return free(w), 0;
     // the shell can take a while to answer: not on the caller's thread (the present path)
+    HANDLE t = CreateThread(NULL, 0, open_folder_main, w, 0, NULL);
+    if (!t) return free(w), 0;
+    CloseHandle(t);
+    return 1;
+}
+
+int plat_open_url(const char *url) {
+    if (!url || strncmp(url, "https://", 8) != 0) return 0;
+    wchar_t *w = malloc(WPATH * sizeof *w);
+    if (!w || !widen(url, w, WPATH)) return free(w), 0;
     HANDLE t = CreateThread(NULL, 0, open_folder_main, w, 0, NULL);
     if (!t) return free(w), 0;
     CloseHandle(t);

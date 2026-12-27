@@ -20,7 +20,7 @@ Zonith started as a fork of [TotK Recomp](https://github.com/valentderah/totk-pc
 
 ### Easy setup
 - **Use your dump as it comes:** NSP and XCI game files, and compressed NSZ and XCZ as they are. The setup unpacks them itself.
-- Game updates **1.1.0, 1.2.1 and 1.4.3**; 1.2.1 and 1.4.3 saves carry over between them.
+- Game updates **1.1.0, 1.1.1, 1.2.1 and 1.4.3**; 1.2.1 and 1.4.3 saves carry over between them.
 - Setup and in-game menu in **12 languages**: English, Russian, Brazilian Portuguese, Simplified Chinese, German, French, Spanish, Italian, Dutch, Japanese, Korean and Vietnamese.
 - **Updating keeps your saves and settings:** run a newer setup on the same folder.
 

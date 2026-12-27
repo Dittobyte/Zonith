@@ -7,7 +7,7 @@ Read from the code that owns each fact, so the file cannot say other than the ga
     runtime/cfg.c        metas[] (key, default, accepted values, live or read at start: the only place a default
                          lives), sections[] (the totk.ini section a key is written to), DECK[] and GOS[] (the device
                          profiles' defaults)
-    runtime/ui/menu.cpp  the tabs (tab_<name>), their group headings (opt_group) and rows: a call whose first two
+    runtime/ui/menu.cpp  the tab order (rows in tab_<name>.cpp), their group headings (opt_group) and rows: a call whose first two
                          arguments are "TOTK_<KEY>" and a UiTextId label, its description the last *_DESC id among
                          its arguments; rows in helper functions are found by following the calls from each tab
     runtime/ui_text.c    the text of those ids in every menu language
@@ -257,15 +257,26 @@ def walk(name, funcs, arrays, tab, out, stack=()):
 
 def read_menu(path):
     text = path.read_text(encoding='utf-8')
-    funcs = functions(text)
-    arrays = {a: re.findall(r'UI_[A-Z0-9_]+', ids) for a, ids in ID_ARRAY.findall(text)}
     order = re.findall(r'UI_MENU_TAB_([A-Z]+)', block(text, 'kTabNames[TAB_COUNT]'))
-    tabs = [t.lower() for t in order if 'tab_' + t.lower() in funcs]
+    tabs, out = [], []
+    for tab in map(str.lower, order):
+        page = path.with_name(f'tab_{tab}.cpp')
+        if not page.exists():
+            continue
+        # Each tab has its own translation unit. Its static helpers and arrays are local to that page.
+        source = page.read_text(encoding='utf-8')
+        funcs = functions(source)
+        arrays = {a: re.findall(r'UI_[A-Z0-9_]+', ids) for a, ids in ID_ARRAY.findall(source)}
+        entry = f'tab_{tab}_rows'
+        if entry not in funcs:
+            raise ManifestError(f'{page}: missing {entry}')
+        events = []
+        walk(entry, funcs, arrays, tab, events)
+        if any('key' in e for e in events):
+            tabs.append(tab)
+            out.extend(events)
     if len(tabs) < 5:
         raise ManifestError(f'{path}: tabs {tabs}; the tab functions or kTabNames moved')
-    out = []
-    for tab in tabs:
-        walk('tab_' + tab, funcs, arrays, tab, out)
     return tabs, out
 
 

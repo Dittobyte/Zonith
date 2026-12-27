@@ -47,7 +47,7 @@ class ManifestTest(unittest.TestCase):
             if s['menu']:
                 self.assertTrue(s['label']['en'] and s['help']['en'], s['key'])
                 self.assertIn(s['tab'], [t['id'] for t in self.m['tabs']])
-        self.assertEqual([t['label']['en'] for t in self.m['tabs'][:2]], ['Screen', 'Game'])
+        self.assertEqual([t['label']['en'] for t in self.m['tabs'][:2]], ['Game', 'Screen'])
         self.assertEqual(self.m['languages'][0], 'en')
 
     def test_known_rows(self):

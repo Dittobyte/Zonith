@@ -34,7 +34,8 @@ class ManifestTest(unittest.TestCase):
         apprun = (ROOT / 'tools' / 'make_release_linux.py').read_text(encoding='utf-8')
         release = (ROOT / 'tools' / 'make_release.py').read_text(encoding='utf-8')
         self.assertEqual(MANIFEST['start'], {'program': ['TotK-Setup.exe', 'TotK-Setup-x86_64.AppImage'],
-                                             'args': ['--play']})
+                                             'args': ['--play'],
+                                             'opens': 'game'})
         self.assertIn('L"--play"', launcher)
         self.assertIn(f'"$HERE/{rl.GAME_DIR}/totk"', apprun)
         self.assertIn('if [ "$1" = "--play" ]', apprun)
@@ -165,7 +166,7 @@ class CheckDestTest(unittest.TestCase):
     """A first install takes a folder that holds only totk.ini (the launcher's settings) and refuses any other file."""
 
     def check(self, dest):
-        ctx = SimpleNamespace(layout=SimpleNamespace(missing=lambda cpu: []), reporter=None, dest=dest,
+        ctx = SimpleNamespace(layout=SimpleNamespace(dev=True, missing=lambda cpu: []), reporter=None, dest=dest,
                               temp=dest / 'build-cache' / 'work', mode='install', state={},
                               options=SimpleNamespace(lang='xx', firmware=None))
         with self.assertRaises(steps.InstallError) as e:
