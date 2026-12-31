@@ -5,6 +5,7 @@
 #include <string.h>
 #include "cfg.h"
 #include "input_map.h"
+#include "input_actions.h"
 #include "platform/platform.h"
 
 const int rt_game_version = 143;
@@ -52,6 +53,8 @@ int plat_file_write_atomic(const char *path, const void *data, size_t n) {
     int ok = fwrite(data, 1, n, f) == n;
     return fclose(f) == 0 && ok;
 }
+const char *ov_language(void) { return "en"; }
+const char *plat_ui_language(void) { return "en"; }
 int plat_exe_path(char *out, size_t cap) { (void)out; (void)cap; return 0; }
 int plat_screen_size(int *w, int *h) { (void)w; (void)h; return 0; }
 int romfs_shaped_prompts_ready(const char *folder, unsigned w, unsigned h) {
@@ -97,6 +100,8 @@ static void seed(const char *path) {
     if (!f) exit(2);
     fputs(keep, f);
     fputs("bind_a = key:f,pad:west\r\nbind_b = key:h,pad:north\r\nvolume = 35\r\n", f);
+    fputs("gameplay_actions = 1\r\naction_mode = advanced\r\naction_advanced_initialized = 1\r\n"
+          "action_jump = key:f,pad:west\r\naction_climb_jump = key:h,pad:none\r\n", f);
     fputs(unrelated, f);
     if (fclose(f)) exit(2);
     if (!cfg_load(path)) exit(2);
@@ -112,7 +117,12 @@ int main(void) {
     seed(path);
     check(mapping(B_A, KEY_F, PAD_WEST, PAD_WEST), "loaded keyboard and both gamepad remaps");
     check(cfg_int("TOTK_VOLUME") == 35, "loaded scalar override");
+    check(cfg_bool("TOTK_GAMEPLAY_ACTIONS") && input_actions_advanced() && cfg_get("TOTK_ACTION_CLIMB_JUMP"),
+          "loaded gameplay actions");
     reset_all();
+    check(!cfg_bool("TOTK_GAMEPLAY_ACTIONS") && !input_actions_advanced() && !cfg_get("TOTK_ACTION_JUMP") &&
+          !cfg_get("TOTK_ACTION_CLIMB_JUMP") && !cfg_bool("TOTK_ACTION_ADVANCED_INITIALIZED"),
+          "gameplay actions and their bindings removed");
     check(saves == 1, "menu schedules persistence");
     check(!cfg_get("TOTK_BIND_A") && !cfg_get("TOTK_BIND_B"), "all binding overrides removed in memory");
     check(mapping(B_A, KEY_E, PAD_EAST, PAD_SOUTH), "A defaults restored for keyboard and both layouts");

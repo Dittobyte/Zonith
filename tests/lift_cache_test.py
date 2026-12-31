@@ -2,7 +2,8 @@
 every chunk, a changed patch site, spin wait or function hook lifts only the chunk that holds it, a site two ordered
 sets contest tests its pick byte (recomp/patches.py `ordered`) while one ordered set alone is emitted as an unordered
 one, a chunk file or cache entry changed behind the cache's back is not taken, a cache that cannot be written only warns, TOTK_LIFT_CACHE=0 and a change to
-the generator's sources or options lift everything, a bound PLT stub (--plt-direct) keys its chunk, and the output
+the generator's sources or options lift everything, a bound PLT stub (--plt-direct) keys its chunk, the
+independent-controls adapter (recomp/input_actions.py) keys main, and the output
 always equals a --no-cache lift's, folded.txt included. No game files.
 
 Run with .venv (lz4 and numpy, as recomp/): python tests/lift_cache_test.py
@@ -17,6 +18,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / 'tests'))
@@ -328,6 +330,32 @@ os.replace = replace_except_cache
         got = gen.plt_bindings(stubs, slots, defs, ['main', 'sdk'], {0x1100, 0x7000, 0x8000})
         self.assertEqual(got, {0x10: 0x1100, 0x20: 0x7000})
         self.assertEqual(gen.plt_bindings(stubs, slots, defs, ['sdk', 'main'], {0x1100, 0x7000, 0x8000})[0x20], 0x8000)
+
+    def test_input_actions_are_in_the_key(self):
+        """The independent-controls adapter turning on or off (a mod that patches one of its functions) lifts main
+        again, its guard word in the lifted code; the configuration header follows it."""
+        import gen
+        self.gen(patch_file(MOV_W8_200))
+        header = self.d / 'gen' / 'input_actions_game_config.h'
+        self.assertIn('int input_actions_game_supported(void){return 0;}', header.read_text())
+        fresh = header.read_bytes()
+        config = {'supported': True, 'reason': 'test', 'base': layout.FIRST_BASE,
+                  'guards': [(H, MOV_W8_100, MOV_W8_300)]}
+        argv = ['gen.py', '--exefs', str(self.d / 'exefs'), '--out', str(self.d / 'gen'), '--modules', 'main',
+                '--jobs', '1', '--chunk-fns', '1', '--patches', str(self.d / 'patches.txt')]
+        (self.d / 'patches.txt').write_text(patch_file(MOV_W8_200))
+        for reused in (0, 3):
+            with mock.patch.object(sys, 'argv', argv), mock.patch.dict(os.environ, {'TOTK_LIFT_CACHE': ''}), \
+                    mock.patch.object(gen.input_actions, 'discover', return_value=config), \
+                    mock.patch.object(gen.input_actions, 'header', return_value='// supported\n'):
+                gen.main()
+            stats = json.loads((self.d / 'gen' / 'main' / 'manifest.json').read_text())['stats']
+            self.assertEqual(stats['chunks_reused'], reused)
+            self.assertIn('0x300ull', self.chunk(2).read_text())
+            self.assertEqual(header.read_text(), '// supported\n')
+        self.assertEqual(self.gen(patch_file(MOV_W8_200))['chunks_reused'], 0)
+        self.assertNotIn('0x300ull', self.chunk(2).read_text())
+        self.assertEqual(header.read_bytes(), fresh)
 
     def test_generator_sources_are_in_the_key(self):
         """A copy of the generator lifts everything again after a comment in its lifter.py changes, and nothing
