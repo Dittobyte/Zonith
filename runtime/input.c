@@ -24,6 +24,7 @@
 #include "host.h"
 #include "input.h"
 #include "input_map.h"
+#include "input_actions.h"
 #include "input_wsys.h"
 #include "nvn_api.h"
 #include "ui/menu.h"
@@ -1032,6 +1033,7 @@ static __attribute__((noinline)) void binds_refresh_changed(void) {
     binds_ready = 1;
     binds_gen++;
     input_map_configure();
+    input_actions_set_native_map(&input_map);   // the gameplay actions' first bindings follow the button bindings
 }
 
 static void binds_refresh(void) {
@@ -1629,11 +1631,56 @@ int input_pad_stick_percent(double pct[2]) {
     return ok;
 }
 
+// Independent gameplay controls (input_actions.c, TOTK_GAMEPLAY_ACTIONS). Under lock: they may route this poll's
+// devices. Not while something of the runtime has the pad (text entry, the settings menu, a quick save, the free
+// camera) or every button of one of its gamepad shortcuts is held.
+static int actions_allowed(void) {
+    if (g_block || g_menu || menu_is_open() || quicksave_busy()) return 0;
+    uint32_t masks[2 * PAD_COMBO_ALT_MAX + 1], held = 0;
+    for (int p = PAD_SOUTH; p <= PAD_GUIDE; p++)
+        if (pad_seen[p]) held |= 1u << p;
+    menu_pad_masks(masks);
+    overlay_pad_masks(masks + PAD_COMBO_ALT_MAX);
+    int freecam = freecam_available();
+    masks[2 * PAD_COMBO_ALT_MAX] = freecam ? freecam_pad_mask() : 0;
+    for (int i = 0; i < 2 * PAD_COMBO_ALT_MAX + 1; i++)
+        if (masks[i] && (held & masks[i]) == masks[i]) return 0;
+    return !freecam || freecam_state() != FREECAM_MOVE;
+}
+
+// Under lock: keys (this poll's sample, after everything else that takes a key) and the gamepad through the gameplay
+// actions. The keys an action takes leave keys, *pads becomes the Switch buttons the gamepad presses past the actions,
+// *native every button the devices hold under the button bindings, for the menu, overlay and free camera combos.
+// Returns the buttons of the other keys and of the actions. With the feature off: input_map_buttons, *pads as it was
+// and *native 0.
+static uint64_t actions_route(uint8_t keys[KEY_COUNT], uint64_t *pads, uint64_t *native) {
+    uint8_t pd[PAD_COUNT];
+    memcpy(pd, pad_seen, sizeof pd);
+    int layout = pad_layout_get(), on = input_actions_enabled();
+    uint64_t held = on ? *pads | input_map_buttons(keys) : 0;
+    uint64_t routed = input_actions_sample(keys, pd, layout, on && actions_allowed());   // off: drops its state
+    *native = held;
+    if (!on) return input_map_buttons(keys);
+    uint64_t owned = input_actions_owned_buttons();
+    *pads = input_map_pad_buttons(pd, layout) & ~owned;
+    return (input_map_buttons(keys) & ~owned) | routed;
+}
+
+// Under lock: the movement and look actions on the sticks, scaled as the stick keys are while walk is held.
+static void actions_sticks(int32_t sl[2], int32_t sr[2], int walk) {
+    int32_t a[4];
+    input_actions_sticks(a);
+    if (walk) for (int i = 0; i < 4; i++) a[i] = (int32_t)(a[i] * walk_scale);
+    pick(&sl[0], &sl[1], a[0], a[1]);
+    pick(&sr[0], &sr[1], a[2], a[3]);
+}
+
 static uint64_t g_buttons_last;   // the merged buttons of the last poll (input_buttons_last)
 
 static void poll_merged(uint64_t *buttons, int32_t *lx, int32_t *ly, int32_t *rx, int32_t *ry) {
     int keyboard_items = 0;
     uint64_t b = 0;
+    uint64_t native = 0;             // the devices' buttons that the gameplay actions may have kept from b (actions_route)
     int32_t sl[2] = {0, 0}, sr[2] = {0, 0};
     uint8_t down[KEY_COUNT] = {0};   // sampled keys for this poll; freecam_gate reads them after the tap is consumed
     plat_mutex_lock(&lock);
@@ -1646,6 +1693,7 @@ static void poll_merged(uint64_t *buttons, int32_t *lx, int32_t *ly, int32_t *rx
         uint64_t now_ns = plat_now_ns();
         binds_refresh();
         int pad_ok = state == 1 && pad_read(&b, sl, sr);
+        uint64_t pads = b, clicks = 0;   // b's parts: the gamepad and the clicks on the map and dialogue
         if (pad_ok) {
             PromptsPad pp = {0};
             for (int p = PAD_SOUTH; p < PAD_COUNT; p++)
@@ -1696,7 +1744,7 @@ static void poll_merged(uint64_t *buttons, int32_t *lx, int32_t *ly, int32_t *rx
             static int map_held, map_a;
             if (!down[KEY_MOUSE_L]) map_held = map_a = 0;
             else if (!map_held) map_held = 1, map_a = menu_cursor_map() && cfg_bool("TOTK_MAP_CLICK");
-            if (map_a) down[KEY_MOUSE_L] = 0, b |= 1ull << B_A;
+            if (map_a) down[KEY_MOUSE_L] = 0, clicks |= 1ull << B_A;
             // While a dialogue box is on screen (menu_cursor.c, TOTK_DIALOGUE_CLICK) the left mouse button presses B,
             // which advances the text and also shows the rest of a line at once, and the right one presses A, instead
             // of their bindings: Y by default, which opens the dialogue log there, and ZL. A press is one or the other
@@ -1709,8 +1757,9 @@ static void poll_merged(uint64_t *buttons, int32_t *lx, int32_t *ly, int32_t *rx
                 int key = click_key[i];
                 if (!down[key]) click_held[i] = click_talk[i] = 0;
                 else if (!click_held[i]) click_held[i] = 1, click_talk[i] = menu_cursor_dialogue();
-                if (click_talk[i]) down[key] = 0, b |= 1ull << click_btn[i];
+                if (click_talk[i]) down[key] = 0, clicks |= 1ull << click_btn[i];
             }
+            b |= clicks;
             // The quick save and quick load keys are quicksave's while it is on (quicksave.c): they reach no binding
             // then, and do nothing while the settings menu or a text entry is open
             if (quicksave_on()) quicksave_keys(down, !g_menu && !g_block);
@@ -1722,15 +1771,21 @@ static void poll_merged(uint64_t *buttons, int32_t *lx, int32_t *ly, int32_t *rx
             // Toggle only mapped keyboard/mouse input, after dialogue remapping and before merging the pad.
             int active = toggle_zl && !pad_used && !g_menu && !g_block && (cap || keyboard_items) &&
                          !menu_cursor_menu() && !menu_cursor_map() && !menu_cursor_dialogue() && !quicksave_busy();
-            b |= input_toggle_zl(&zl_toggle, input_map_buttons(down), active, capture);
+            // bound: the keys the gameplay actions leave to the button and stick bindings. The prompts, the walk key
+            // and the free camera key read down.
+            uint8_t bound[KEY_COUNT];
+            memcpy(bound, down, sizeof bound);
+            uint64_t keys = actions_route(bound, &pads, &native);
+            b = clicks | pads | input_toggle_zl(&zl_toggle, keys, active, capture);
             int32_t k[2];
             int walk = walk_key != KEY_NONE && down[walk_key];
-            input_map_stick(down, 0, k);
+            input_map_stick(bound, 0, k);
             if (walk) k[0] = (int32_t)(k[0] * walk_scale), k[1] = (int32_t)(k[1] * walk_scale);
             pick(&sl[0], &sl[1], k[0], k[1]);
-            input_map_stick(down, 1, k);
+            input_map_stick(bound, 1, k);
             if (walk) k[0] = (int32_t)(k[0] * walk_scale), k[1] = (int32_t)(k[1] * walk_scale);
             pick(&sr[0], &sr[1], k[0], k[1]);
+            actions_sticks(sl, sr, walk);
             // A second key can be pressed while a shortcut is open. Keep the mouse on the visible selector.
             int selector = mouse_shortcut(b, &shortcut);
             mouse_camera(k, selector);
@@ -1738,7 +1793,7 @@ static void poll_merged(uint64_t *buttons, int32_t *lx, int32_t *ly, int32_t *rx
             // (the scroll wheel zooms, wheel_route)
             if (menu_cursor_map()) pick(&sl[0], &sl[1], k[0], k[1]);
             else pick(&sr[0], &sr[1], k[0], k[1]);
-            int32_t shake = shake_stick(input_map_held(down, B_SHAKE));
+            int32_t shake = shake_stick(input_map_held(bound, B_SHAKE));
             if (shake) sr[0] = shake, sr[1] = 0;
             // A mouse shake (mouse_direct.c) moves the stick with the mouse, side by side, and lets go when it rests
             else if (input_direct_mouse_shake()) sr[0] = input_direct_mouse_shake() * STICK_MAX, sr[1] = 0;
@@ -1750,6 +1805,10 @@ static void poll_merged(uint64_t *buttons, int32_t *lx, int32_t *ly, int32_t *rx
             prompts_switch_keys(&psw, down, now_ns);
             prompts_switch_mouse(&psw, delta, now_ns);
         } else {
+            uint8_t bound[KEY_COUNT] = {0};   // the window in the background: the gamepad alone
+            uint64_t keys = actions_route(bound, &pads, &native);
+            b = pads | keys;
+            actions_sticks(sl, sr, 0);
             prompts_switch_keys_lost(&psw);
             zl_toggle.latched = 0;
             zl_toggle.held = 1;   // require a release after focus returns
@@ -1784,24 +1843,28 @@ static void poll_merged(uint64_t *buttons, int32_t *lx, int32_t *ly, int32_t *rx
     gameplay_tweaks_apply(__atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED), keyboard_items || input_gameplay_active(),
                           &b, &sl[0], &sl[1], &sr[0], &sr[1]);
     rec_apply(b, sl, sr);
+    // The combos below take their buttons also while the gameplay actions keep them from the game (native); what they
+    // take from held, b loses too
+    uint64_t held = b | native, before = held;
     // Track configured gamepad shortcuts before the menu clears the buttons. A hold through menu close is not a new press.
     int layout = pad_layout_get();
     static int overlay_held[PAD_COMBO_ALT_MAX];
     static uint32_t overlay_prev[PAD_COMBO_ALT_MAX];
     uint32_t overlay_masks[PAD_COMBO_ALT_MAX];
     overlay_pad_masks(overlay_masks);
-    int overlay = pad_combo_list_eval(overlay_masks, overlay_held, overlay_prev, &b, layout);
+    int overlay = pad_combo_list_eval(overlay_masks, overlay_held, overlay_prev, &held, layout);
     static int combo_held[PAD_COMBO_ALT_MAX];
     static uint32_t combo_prev[PAD_COMBO_ALT_MAX];
     uint32_t menu_masks[PAD_COMBO_ALT_MAX];
     menu_pad_masks(menu_masks);
-    int toggle = pad_combo_list_eval(menu_masks, combo_held, combo_prev, &b, layout);
+    int toggle = pad_combo_list_eval(menu_masks, combo_held, combo_prev, &held, layout);
     if (menu_is_open()) {
-        b = 0;
+        held = 0;
         sl[0] = sl[1] = sr[0] = sr[1] = 0;
     }
     if (toggle || g_menu || g_block) overlay = 0;
-    freecam_gate(&b, sl, sr, down, toggle || g_menu || g_block);   // free camera takes the pad while moving; the key reads this poll's sample (freecam.c)
+    freecam_gate(&held, sl, sr, down, toggle || g_menu || g_block);   // free camera takes the pad while moving; the key reads this poll's sample (freecam.c)
+    b &= ~(before & ~held);
     plat_mutex_unlock(&lock);
     if (toggle) menu_toggle();
     if (overlay) menu_perf_cycle();

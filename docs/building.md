@@ -158,6 +158,14 @@ omfs`): no build step reads it, and
    the installer maps to are in `installer/screens.py`); `build_game.py` copies every `romfs-patches*`
    folder next to `totk.exe`.
 
+   For independent gameplay bindings ([controls.md](controls.md)) `gen.py` also writes
+   `input_actions_game_config.h` and adds the hooks (`recomp/input_actions.py`). Only the verified game 1.4.3 `main`
+   gets them, checked instruction by instruction, with the action names read from the user's own executable; another
+   version, or a patch line in one of the functions they touch, gets a header that leaves the normal controls. The
+   `independent controls:` line of the lift says which. `runtime/input_actions_game.c` includes the header, so it is
+   compiled at install time (`INSTALL_SIDE`); the rest is in the prebuilt runtime library. A generated folder from before
+   this needs one more `gen.py` run.
+
 6. Prepare the shaders (once per build folder and translator). It needs `refs\MacNativeGames` (`tools\fetch_refs.sh`)
    for the shared shader list:
 

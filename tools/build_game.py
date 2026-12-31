@@ -255,10 +255,10 @@ DEFAULT_DEPS = ROOT / 'toolchain' / 'deps-mingw'
 # functions sit on it). mouse_direct.c, ov_ability.c, freecam.c, exit_buttons.c and frame_rate.c also register host callbacks
 # relative to that version's patch page. plugin_init.c reads the install's own plugin records from patches.h (RT_PLUGINS, RT_PLUGIN_WRITES): a mod plugin
 # the rebuild built in. A library source that includes one of PER_VERSION_HEADERS stops the library build
-# (library_sources).
+# (library_sources). input_actions_game.c includes the adapter configuration gen.py writes for the player's executable.
 INSTALL_SIDE = {'romfs.c', 'patches.c', 'ov_zstd.c', 'mouse_direct.c', 'ov_ability.c', 'plugin_init.c', 'freecam.c',
-                'exit_buttons.c', 'frame_rate.c'}
-PER_VERSION_HEADERS = ('"patches.h"', '"romfs_config.h"')
+                'exit_buttons.c', 'frame_rate.c', 'input_actions_game.c'}
+PER_VERSION_HEADERS = ('"patches.h"', '"romfs_config.h"', '"input_actions_game_config.h"')
 LIB_NAME = 'libtotkrt.a'
 AR = UCRT / 'llvm-ar.exe' if WIN else on_path('llvm-ar')
 WINDRES = UCRT / 'windres.exe'   # runtime/totk.rc: the manifest of totk.exe
@@ -453,7 +453,7 @@ def install_stamp(out, runtime_lib):
     link depend on this file, which is rewritten only when the hash changes, so new contents rebuild them whatever the
     file dates are."""
     files = sorted((p for p in RUNTIME.rglob('*') if p.is_file() and
-                    (p.suffix in ('.h', '.inc') or (p.parent == RUNTIME and p.name in INSTALL_SIDE)
+                    (p.suffix in ('.h', '.inc', '.def') or (p.parent == RUNTIME and p.name in INSTALL_SIDE)
                      or p == RUNTIME / CONFIG_SOURCE)),
                    key=lambda p: p.relative_to(RUNTIME).as_posix())
     h = hashlib.sha256()
@@ -1274,6 +1274,8 @@ def main():
     if not (gen / 'layout.json').is_file():
         sys.exit(f'{gen / "layout.json"} not found: run the generator first')
 
+    if not args.make_runtime_lib and not (gen / 'input_actions_game_config.h').is_file():
+        sys.exit('Independent-controls configuration missing: regenerate with recomp/gen.py before building')
     layout = read_layout(gen)
     names = [n for n, _, _ in layout]
     wanted = args.modules.split(',') if args.modules else names

@@ -67,6 +67,7 @@ sys.path.insert(0, str(ROOT / 'recomp'))
 
 import flags  # noqa: E402
 import hostmem  # noqa: E402
+import input_actions  # noqa: E402
 import jumptables  # noqa: E402
 import patches  # noqa: E402
 import regs  # noqa: E402
@@ -382,12 +383,13 @@ class Emitter:
 
     def __init__(self, mod, starts, patched=None, reg_locals=regs.LOCALS, callee_saved=True, spins=None,
                  v_locals=vlocals.LOCALS, v_trust=False, hooks=None, fn_enter_all=False, picks=None, origs=None,
-                 codes=None, plt_direct=False, plt=None, polls=None):
+                 codes=None, plt_direct=False, plt=None, polls=None, actions=None):
         self.mod = mod
         # gen.py --plt-direct: {PLT stub start: the function its JUMP_SLOT resolves to} (plt_bindings); the option
         # itself only keys the lift (generator_key)
         self.plt = plt or {}
         self.uses_plt = False
+        self.actions = actions or {}   # the independent-controls adapter, main only (recomp/input_actions.py)
         self.starts = starts
         self.patched = patched or {}   # {address: [(set index, [replacement words])]} (recomp/patches.py)
         self.picks = picks or {}       # {contested site: (pick index, {ordered set: value})} (recomp/patches.py)
@@ -868,7 +870,7 @@ def chunk_text(name, number, emitter, fns):
     copies = []
     for entry, end in fns:
         lines, r = emitter.function(entry, end)
-        body.append('\n'.join(lines))
+        body.append(input_actions.wrap_function('\n'.join(lines), entry, fn_head, fname, emitter.actions))
         refs |= r
         if entry in emitter.origs:
             body.append(emitter.unpatched_copy(entry, end, refs))
@@ -932,9 +934,10 @@ _W = {}  # worker state: 'mods' {name: (path, base)}, 'starts' {name: sorted arr
          # 'reads' {name: [(start, end)]} module bytes read since the last chunk
 
 
-def _worker_init(mods, starts, table, opts, jobs, plt=None):
+def _worker_init(mods, starts, table, opts, jobs, plt=None, actions=None):
     _W['plt'] = plt or {}   # gen.py --plt-direct: {module: {stub: target}}
     _W['jobs'] = jobs
+    _W['actions'] = actions or {}   # the independent-controls adapter (recomp/input_actions.py discover)
     _W['mods'] = mods
     _W['starts'] = starts
     _W['patches'] = table
@@ -951,6 +954,8 @@ def _emitter(name):
         # Module.read is how the jump tables (recomp/jumptables.py _eval) read .text and .rodata at lift time: the
         # bytes it returns become part of the generated code, so <mod>/folded.txt lists them
         mod.record_reads(_W['reads'].setdefault(name, []))
+        actions = _W['actions'] if name == 'main' else {}
+        mod = input_actions.shadow_module(mod, actions)
         e = _W['emitters'][name] = Emitter(mod, set(_W['starts'][name].tolist()),
                                            _W['patches'].for_module(name, base),
                                            spins=_W['patches'].spins_for(name, base),
@@ -959,7 +964,7 @@ def _emitter(name):
                                            picks=_W['patches'].picks_for(name, base),
                                            origs=_W['patches'].origs_for(name, base),
                                            codes=_W['patches'].codes_for(name, base),
-                                           plt=_W['plt'].get(name), **_W['opts'])
+                                           plt=_W['plt'].get(name), actions=actions, **_W['opts'])
     return e
 
 
@@ -1282,6 +1287,7 @@ def main():
     if unknown:
         raise SystemExit(f'not in {args.exefs}: {", ".join(sorted(unknown))}')
 
+    actions = {'supported': False, 'reason': 'main module not requested'}
     paths, starts_abs, info, tasks = {}, {}, {}, []
     pending_keys = []   # (estimate, name, number, path, fns, chunk_key arguments), keyed once PLT bindings are known
     stubs, slots, defs = {}, {}, {}   # gen.py --plt-direct inputs per module
@@ -1318,6 +1324,12 @@ def main():
         patched, spins, picks = table.for_module(name, base), table.spins_for(name, base), table.picks_for(name, base)
         codes = table.codes_for(name, base)
         origs = table.origs_for(name, base)
+        if name == 'main':
+            # A mod's new code words and its copies of a function (patches.py `code`, `orig`) count as patches of it
+            actions = (input_actions.discover(mod, path, abs_starts.tolist(), {*patched, *codes, *origs})
+                       if not args.limit else {'supported': False, 'reason': 'partial function emission'})
+            if actions['supported']:
+                mkey = _key(mkey, 'input_actions', actions['guards'])
         bad = sorted(origs - set(abs_starts.tolist()))
         if bad:
             raise SystemExit(f'{args.patches}: orig {", ".join(hex(a) for a in bad)} is no function start of {name}')
@@ -1360,6 +1372,13 @@ def main():
         key = chunk_key(*kargs, plt=plt.get(name), polls=table.polls_for(name, paths[name][1]))
         tasks.append((est_sum, (name, number, path, fns, key)))
 
+    # Written for every game version: one the adapter does not support gets the native-controls fallback. A lift of
+    # other modules alone keeps the header of the main lifted before.
+    config_path = args.out / 'input_actions_game_config.h'
+    if 'main' in want or not config_path.exists():
+        write_if_changed(config_path, input_actions.header(actions, GENERATED_MARKER))
+        print('independent controls: ' + actions['reason'], file=sys.stderr, flush=True)
+
     # Largest chunks first, so the pool does not end on a long tail.
     tasks.sort(key=lambda t: -t[0])
     results = {name: [] for name in info}
@@ -1389,7 +1408,7 @@ def main():
         try:
             # Chunk writes are atomic and idempotent, so a chunk lost with a failed pool is simply emitted again.
             # Its folded bytes come with its result: a chunk emitted again reads them again in its new worker.
-            with ctx.Pool(jobs, initializer=_worker_init, initargs=(paths, starts_abs, table, opts, jobs, plt)) as pool:
+            with ctx.Pool(jobs, initializer=_worker_init, initargs=(paths, starts_abs, table, opts, jobs, plt, actions)) as pool:
                 for r in pool.imap_unordered(_emit_chunk, pending, chunksize=1):
                     results[r['module']].append(r)
                     folded[r['module']] += r['folded']

@@ -13,6 +13,7 @@ extern "C" {
 #include "fs.h"
 #include "input.h"
 #include "input_map.h"
+#include "input_actions.h"
 #include "ui_text.h"
 }
 
@@ -25,6 +26,7 @@ static const char *const kControlKeys[] = {
     "STICK_DEADZONE", "LSTICK_DEADZONE", "RSTICK_DEADZONE", "STICK_SENS",
     "MOUSE_MODE", "MOUSE_SENS", "MOUSE_AIM_SCALE", "MOUSE_STRIP_VERTICAL", "MENU_CURSOR", "MAP_CLICK", "DIALOGUE_CLICK", "POINTER_IMAGE",
     "TOGGLE_ZL", "WALK_KEY", "WALK_SCALE",
+    "GAMEPLAY_ACTIONS", "ACTION_MODE",   // the ACTION_* bindings: reset_tab (menu.cpp)
 };
 
 static char g_bind_names[ACTION_COUNT][BINDS_KEY_LEN];
@@ -126,6 +128,19 @@ static void row_walk_key(void) {
                     -1, taken);
 }
 
+// Independent gameplay bindings (input_actions.c): the switch, and while it is on (or searched for) its bindings.
+static void rows_gameplay_actions(void) {
+    opt_group(UI_ACTION_GROUP);
+    const bool supported = input_actions_supported() != 0;
+    if (!supported) opt_disable_next(UI_ACTION_UNSUPPORTED);
+    opt_toggle("TOTK_GAMEPLAY_ACTIONS", UI_ACTION_ENABLE, UI_ACTION_ENABLE_DESC);
+    if (!supported || !(input_actions_enabled() || opt_filter_active() || opt_count_only())) return;
+    static const UiTextId modes[] = {UI_ACTION_STANDARD, UI_ACTION_ADVANCED};
+    if (opt_choice("TOTK_ACTION_MODE", UI_ACTION_MODE, modes, 2, UI_ACTION_MODE_DESC) && input_actions_advanced())
+        input_actions_initialize_advanced();
+    binds_gameplay_rows();
+}
+
 void tab_controls_rows(float scale) {
     // 1. Gamepad
     opt_group(UI_MENU_GROUP_GAMEPAD);
@@ -197,6 +212,9 @@ void tab_controls_rows(float scale) {
     // 3. Shortcuts
     rows_shortcuts();
 
-    // 4. Button Remapping
+    // 4. Gameplay actions
+    rows_gameplay_actions();
+
+    // 5. Button Remapping
     binds_rows(scale);
 }

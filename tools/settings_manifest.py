@@ -310,7 +310,7 @@ def texts(tables, id):
 
 
 def group_id(ui_id):
-    return re.sub(r'^UI_MENU_(?:GROUP_)?|_GROUP$', '', ui_id).lower()
+    return re.sub(r'^UI_(?:MENU_)?(?:GROUP_)?|_GROUP$', '', ui_id).lower()
 
 
 def build(root=ROOT):

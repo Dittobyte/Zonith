@@ -47,6 +47,7 @@ extern "C" {
 #include "fs.h"
 #include "input.h"
 #include "input_map.h"
+#include "input_actions.h"
 #include "input_wsys.h"
 #include "mods.h"
 #include "perfmon.h"
@@ -881,6 +882,7 @@ static void reset_all(void) {
     binds_setting_keys(bindings, bind_keys);
     for (int a = 0; a < ACTION_COUNT; a++) keys[n++] = bind_keys[a];
     int done = cfg_reset(keys, n);
+    input_actions_reset();   // one key per action and situation, not in the settings table
     opt_save_soon();
     rt_log("menu: reset %d settings to their defaults", done);
 }
@@ -905,6 +907,7 @@ static void reset_tab(int tab) {
     default: return;
     }
     int done = n > 0 && ptr ? cfg_reset(ptr, n) : 0;
+    if (tab == TAB_CONTROLS) input_actions_reset();
     opt_save_soon();
     rt_log("menu: reset %d settings in tab %d to their defaults", done, tab);
 }
