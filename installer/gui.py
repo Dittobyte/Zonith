@@ -151,10 +151,10 @@ class ScrollArea(ttk.Frame):
         root = self.winfo_toplevel()
         root.bind('<FocusIn>', self.reveal_focus, add='+')
         root.bind('<MouseWheel>', self.wheel, add='+')
-        # On X11 Tk 9 delivers wheel ticks as MouseWheel. Button-4 and Button-5 now bind side buttons.
+        # Tk 9 on X11 delivers the wheel as MouseWheel and maps Button-4/5 to side buttons.
         if sys.platform.startswith('linux') and tk.TkVersion < 9:
-            root.bind('<Button-4>', self.wheel, add='+')
-            root.bind('<Button-5>', self.wheel, add='+')
+            for sequence in ('<Button-4>', '<Button-5>'):
+                root.bind(sequence, self.wheel, add='+')
 
     def contains(self, widget):
         return widget is self.canvas or str(widget).startswith(str(self.content) + '.') or widget is self.content
@@ -684,13 +684,11 @@ class App:
         form = self.form()
         state = form.installed_state()
         self.match_prefill(state)
-        if state is not None:
-            self.update_hint.configure(text=self.cat('ui.update_mode'))
-            recorded = ini.installed_language(form.dest.strip(), state)
-            if recorded in ini.LANGUAGE_CHOICES and not self.lang_touched:
-                self.vars['lang'].set(self.lang_label(recorded))
-        else:
-            self.update_hint.configure(text='')
+        self.update_hint.configure(text=self.cat('ui.update_mode') if state is not None else '')
+        if not self.lang_touched:
+            recorded = ini.installed_language(form.dest.strip(), state) if state is not None else None
+            code = recorded if recorded in ini.LANGUAGE_CHOICES else self.lang_code
+            self.vars['lang'].set(self.lang_label(code))
         self.fit()
 
     def pick_file(self, name, pick_id):
