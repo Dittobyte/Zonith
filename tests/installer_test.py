@@ -2740,7 +2740,8 @@ class FsrTest(unittest.TestCase):
 
 
 class InstallInSetupFolderTest(unittest.TestCase):
-    """Issue #723: installing into the release folder itself succeeds when it holds only release items."""
+    """Issue #723: installing into the release folder itself is refused, whatever it holds: a newer setup replaces that
+    folder and would delete the game (layout.py replaced_folder)."""
 
     def run_check(self, dest, root, dev=False):
         layout = SimpleNamespace(root=root, dev=dev, missing=lambda cpu: [])
@@ -2751,21 +2752,21 @@ class InstallInSetupFolderTest(unittest.TestCase):
             steps.Check().run(ctx)
         return e.exception.id
 
-    def test_release_folder_passes_empty_check(self):
+    def test_release_folder_is_refused(self):
         with tempfile.TemporaryDirectory() as d:
             dest = Path(d)
             (dest / 'TotK-Setup.exe').write_bytes(b'exe')
             (dest / 'VERSION').write_text('0.5.3\n', encoding='utf-8')
             (dest / 'bin').mkdir()
             (dest / 'recomplauncher.json').write_text('{}\n', encoding='utf-8')
-            self.assertEqual(self.run_check(dest, dest, dev=False), 'check.lang_unknown')
+            self.assertEqual(self.run_check(dest, dest, dev=False), 'check.dest_replaced')
 
     def test_stray_file_in_release_folder_is_refused(self):
         with tempfile.TemporaryDirectory() as d:
             dest = Path(d)
             (dest / 'TotK-Setup.exe').write_bytes(b'exe')
             (dest / 'unrelated.txt').write_text('x', encoding='utf-8')
-            self.assertEqual(self.run_check(dest, dest, dev=False), 'check.dest_not_empty')
+            self.assertEqual(self.run_check(dest, dest, dev=False), 'check.dest_replaced')
 
     def test_other_folder_with_release_names_is_refused(self):
         with tempfile.TemporaryDirectory() as d:

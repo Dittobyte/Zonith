@@ -223,7 +223,7 @@ def main():
                str(harness), str(ROOT / 'runtime' / 'mod_zip.c'),
                str(ROOT / 'runtime' / 'mod_install.c'), str(plat_src), '-o', str(exe)]
         if os.name == 'nt':
-            cmd += ['-lpsapi', '-lbcrypt', '-luser32', '-lwinmm', '-lole32', '-lshell32', '-luuid']
+            cmd += ['-lpsapi', '-lbcrypt', '-luser32', '-lwinmm', '-lole32', '-lshell32', '-luuid', '-lws2_32']
         else:
             cmd += ['-lpthread', '-ldl', '-lm']
         env = dict(os.environ)

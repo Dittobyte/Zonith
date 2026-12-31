@@ -55,6 +55,9 @@ int plat_process_affinity(uint64_t m) { return 0; }
 int plat_thread_perf_core(void) { return 0; }
 const char *cfg_get(const char *name) { return NULL; }
 int64_t frame_step_world_us(void) { return 0; }
+const char rt_port_version[] = "0.0.0";
+void plat_local_time(struct tm *out) { memset(out, 0, sizeof *out); }
+const char *rt_log_path(void) { return NULL; }   // no session log
 
 int main(int argc, char **argv) {
     rt_trace = argc > 1 ? RT_TRACE_PERF : 0;

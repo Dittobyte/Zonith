@@ -95,16 +95,16 @@ int main(void) {
     for (unsigned i = 0; i < sizeof versions / sizeof *versions; i++) {
         version = versions[i]; fixture();
         float position[3] = {0};
-        assert(player_pos(position));
+        assert(frame_step_player_pos(position));
         assert(position[0] == -700.0f && position[1] == 140.0f && position[2] == 870.0f);
-        singleton = 0; assert(!player_pos(position));
-        fixture(); put64(0x800, 0); if (RT_V110) assert(!player_pos(position));
-        fixture(); put32(0x2000 + 0x50, 13); assert(!player_pos(position));
-        fixture(); put32(0x4000 + 0x20, 0); assert(!player_pos(position));
-        fixture(); put64(0x4000 + 0x28, 0); assert(!player_pos(position));
-        fixture(); memory[0x7000] = 'X'; assert(!player_pos(position));
+        singleton = 0; assert(!frame_step_player_pos(position));
+        fixture(); put64(0x800, 0); if (RT_V110) assert(!frame_step_player_pos(position));
+        fixture(); put32(0x2000 + 0x50, 13); assert(!frame_step_player_pos(position));
+        fixture(); put32(0x4000 + 0x20, 0); assert(!frame_step_player_pos(position));
+        fixture(); put64(0x4000 + 0x28, 0); assert(!frame_step_player_pos(position));
+        fixture(); memory[0x7000] = 'X'; assert(!frame_step_player_pos(position));
         fixture(); float bad = NAN; memcpy(memory + 0x6000 + 0x2b4, &bad, 4);
-        assert(!player_pos(position));
+        assert(!frame_step_player_pos(position));
         printf("world-clock player walk: version %d passed\n", version);
     }
     check_steps();

@@ -38,7 +38,7 @@ def main():
             command += ['-fuse-ld=lld', '-D_WIN32_WINNT=0x0A00', '-Wl,--exclude-all-symbols']
         command += [str(ROOT / 'tests/directory_enumeration_check.c'), '-o', str(exe)]
         if os.name == 'nt':
-            command += ['-lbcrypt', '-lpsapi', '-luser32', '-lwinmm', '-lole32', '-lshell32', '-luuid']
+            command += ['-lbcrypt', '-lpsapi', '-luser32', '-lwinmm', '-lole32', '-lshell32', '-luuid', '-lws2_32']
         else:
             command += ['-lpthread', '-ldl', '-lm']
         subprocess.run(command, check=True)

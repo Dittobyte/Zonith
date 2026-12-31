@@ -65,6 +65,11 @@ static const char *cfg_env;
 static const char *cfg_get(const char *name) { (void)name; return cfg_env; }
 static void *vkGetDeviceProcAddr(void *device, const char *name) { (void)device; (void)name; return NULL; }
 typedef struct { int has_nv_checkpoints; void *device; } VkCtx;
+static struct { int amd; } vk_caps;                // the marks are on by default on AMD GPUs only
+static void *pt_pool;                              // TOTK_PASS_TIMES, off here
+static uint32_t pt_owner[VK_PASS_MARKS];
+static void pass_times_init(VkCtx *c) { (void)c; }
+static void pass_times_poll(void) {}
 
 static int rec_calls;
 static void rec_pass_mark(VkCommandBuffer cb, uint32_t id, int end) { (void)cb; (void)id; (void)end; rec_calls++; }
@@ -76,12 +81,14 @@ static void log_lines(char *t) { (void)t; }
 static void nv_report(void) {}
 static const uint8_t *gfx_shader_input_id(const GfxShader *s) { (void)s; static const uint8_t id[8] = {1, 2, 3, 4, 5, 6, 7, 8}; return id; }
 
+static void describe_rec(const VkPassMark *m, char *o, size_t size);
 PRODUCTION
 
 static void reset_all(const char *cfg, int marker, int nv) {
     cfg_env = cfg;
     write_marker = marker ? (PFN_vkCmdWriteBufferMarkerAMD)(uintptr_t)1 : NULL;
     words = marker ? words_buf : NULL;
+    vk_caps.amd = marker;
     set_checkpoint = nv ? (PFN_vkCmdSetCheckpointNV)(uintptr_t)1 : NULL;
     vk_pass_marks_on = pm_amd = pm_host = 0;
     host_last.id = 0;
@@ -158,6 +165,7 @@ def main():
         + "\n" + extract("const VkPassMark *vk_pass_mark_record(")
         + "\n" + extract("static unsigned long long shader_id(")
         + "\n" + extract("static void describe_mark(")
+        + "\n" + extract("static void describe_rec(const VkPassMark *m, char *o, size_t size) {")
         + "\n" + extract("void vk_pass_marks_report(")
     )
     harness = HARNESS.replace("PRODUCTION", production)

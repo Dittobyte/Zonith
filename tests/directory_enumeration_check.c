@@ -76,6 +76,7 @@ static int fixture_fstatat(int fd, const char *name, struct stat *st, int flags)
 
 static int expect_fatal;
 void rt_log(const char *fmt, ...) { (void)fmt; }
+void stats_save_changed(void) {}   // stats.c, which a commit tells about the new save
 void rt_fatal(const char *fmt, ...) {
     va_list args;
     va_start(args, fmt);

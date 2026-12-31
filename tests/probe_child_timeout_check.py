@@ -25,10 +25,10 @@ def main():
         if args.deps:
             command += ['-I', str(args.deps / 'include'), '-L', str(args.deps / 'lib')]
         if os.name == 'nt':
-            command += ['-D_WIN32_WINNT=0x0A00', '-Wl,--exclude-all-symbols']
+            command += ['-fuse-ld=lld', '-D_WIN32_WINNT=0x0A00', '-Wl,--exclude-all-symbols']
         command += [str(Path(__file__).with_suffix('.c')), '-o', str(executable)]
         if os.name == 'nt':
-            command += ['-lbcrypt', '-lpsapi', '-luser32', '-lwinmm', '-lole32', '-lshell32', '-luuid']
+            command += ['-lbcrypt', '-lpsapi', '-luser32', '-lwinmm', '-lole32', '-lshell32', '-luuid', '-lws2_32']
         else:
             command += ['-lpthread', '-ldl', '-lm']
         subprocess.run(command, check=True, timeout=120)
