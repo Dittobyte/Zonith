@@ -10,7 +10,7 @@ Read from the code that owns each fact, so the file cannot say other than the ga
     runtime/ui/menu.cpp  the tab order (rows in tab_<name>.cpp), their group headings (opt_group) and rows: a call whose first two
                          arguments are "TOTK_<KEY>" and a UiTextId label, its description the last *_DESC id among
                          its arguments; rows in helper functions are found by following the calls from each tab
-    runtime/ui_text.c    the text of those ids in every menu language
+    runtime/ui_text.c    the text of those ids in every menu language, from the ui_text/<lang>.inc files it includes
 
 Every metas[] key is listed. "menu": false marks a key no row of the menu shows (an older key, a value the game writes
 itself such as the Amiibo page's folder, a test switch); a host shows only the menu ones. "range" is what totk.ini
@@ -131,9 +131,13 @@ def expand(text):
     return text
 
 
+INCLUDED_TABLE = re.compile(r'^#include "(ui_text/\w+\.inc)"$', re.M)
+
+
 def read_text(path, languages):
     """{lang: {id: text}} of every text_<lang> table; lang as metas[] MENU_LANG names it (pt-BR, zh-Hans)."""
-    text = expand(path.read_text(encoding='utf-8'))
+    source = path.read_text(encoding='utf-8')
+    text = expand(INCLUDED_TABLE.sub(lambda m: (path.parent / m.group(1)).read_text(encoding='utf-8'), source))
     by_suffix = {code.lower().replace('-', '_'): code for code in languages}
     tables = {}
     for m in re.finditer(r'static const char \*const text_(\w+)\[UI_TEXT_COUNT\] = \{', text):
@@ -268,6 +272,8 @@ def read_menu(path):
         funcs = functions(source)
         arrays = {a: re.findall(r'UI_[A-Z0-9_]+', ids) for a, ids in ID_ARRAY.findall(source)}
         entry = f'tab_{tab}_rows'
+        if entry not in funcs and not re.search(r'\bopt_\w+\("TOTK_', source):
+            continue   # a page that draws itself (achievements): no setting rows
         if entry not in funcs:
             raise ManifestError(f'{page}: missing {entry}')
         events = []

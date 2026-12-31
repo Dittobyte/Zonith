@@ -444,6 +444,7 @@ class CatalogTest(unittest.TestCase):
         for loc, lang in (('ru_RU.UTF-8', 'ru'), ('pt_BR.UTF-8', 'pt-BR'), ('pt_PT.UTF-8', 'en'),
                           ('zh_CN.UTF-8', 'zh-Hans'), ('zh_TW.UTF-8', 'zh-Hans'), ('zh_HK', 'zh-Hans'),
                           ('de_AT.UTF-8', 'de'), ('fr_CA', 'fr'), ('ja_JP.UTF-8', 'ja'), ('ko_KR.UTF-8', 'ko'),
+                          ('fr@euro', 'fr'), ('de@euro', 'de'), ('zh@Hans', 'zh-Hans'), ('pt@BR', 'en'),
                           ('pt-Latn-BR', 'pt-BR'),
                           ('PT_latn_br', 'pt-BR'),
                           ('pt_BR.UTF-8', 'pt-BR'),
@@ -715,6 +716,24 @@ class SmallScreenTest(unittest.TestCase):
         self.app = gui.App(self.root, 'en', layouts.dev_layout(ROOT))
         self.root.update()
 
+    def test_language_prefill_follows_destination_until_manually_selected(self):
+        app = self.app
+        installed = Path(self.tmp.name) / 'installed'
+        installed.mkdir()
+        statefile.save(installed, statefile.empty('old') | {'lang': 'de'})
+        fresh = Path(self.tmp.name) / 'fresh'
+        app.vars['dest'].set(str(installed))
+        self.assertEqual(app.selected_lang(), 'de')
+        app.vars['dest'].set(str(fresh))
+        self.assertEqual(app.selected_lang(), 'en-US')
+
+        app.lang_box.set(app.lang_label('pt-BR'))
+        app.lang_box.event_generate('<<ComboboxSelected>>')
+        app.vars['dest'].set(str(installed))
+        self.assertEqual(app.selected_lang(), 'pt-BR')
+        app.vars['dest'].set(str(fresh))
+        self.assertEqual(app.selected_lang(), 'pt-BR')
+
     def assert_start_visible(self):
         self.assertLessEqual(self.root.winfo_height(), 700)
         bottom = self.app.start_button.winfo_rooty() + self.app.start_button.winfo_height()
@@ -768,30 +787,36 @@ class SmallScreenTest(unittest.TestCase):
         self.app.toggle_details()
         self.root.update()
         canvas = self.app.scroll_areas['form'].canvas
-        for delta, button in ((-120, 5), (120, 4)):
-            for legacy in (False, True):
-                with self.subTest(button=button, legacy=legacy):
-                    canvas.yview_moveto(0 if delta < 0 else 1)
-                    self.root.update()
-                    before = canvas.yview()[0]
-                    if not legacy:
-                        canvas.event_generate('<MouseWheel>', delta=delta)
-                    elif sys.platform.startswith('linux') and gui.tk.TkVersion < 9:
-                        canvas.event_generate(f'<Button-{button}>')
-                    else:
-                        self.app.scroll_areas['form'].wheel(SimpleNamespace(widget=canvas, num=button, delta=0))
-                    self.root.update()
-                    after = canvas.yview()[0]
-                    if delta < 0:
-                        self.assertGreater(after, before)
-                    else:
-                        self.assertLess(after, before)
-                    self.assert_start_visible()
+        canvas.yview_moveto(0)
+        canvas.event_generate('<MouseWheel>', delta=-120)
+        self.root.update()
+        self.assertGreater(canvas.yview()[0], 0)
+        canvas.event_generate('<MouseWheel>', delta=120)
+        self.root.update()
+        self.assertEqual(canvas.yview()[0], 0)
+        self.assert_start_visible()
 
-    @unittest.skipUnless(sys.platform.startswith('linux'), 'Linux wheel bindings')
-    def test_only_tk8_binds_wheel_buttons(self):
-        for button in (4, 5):
-            self.assertEqual(bool(self.root.bind(f'<Button-{button}>')), gui.tk.TkVersion < 9)
+        if sys.platform.startswith('linux') and gui.tk.TkVersion >= 9:
+            # The old wheel bindings must leave side buttons available to later handlers.
+            seen = []
+            for button in ('<Button-4>', '<Button-5>'):
+                self.root.bind(button, lambda e: seen.append(e.num), add='+')
+                canvas.event_generate(button)
+            self.root.update()
+            self.assertEqual(len(seen), 2)
+            self.assertEqual(canvas.yview()[0], 0)
+        elif sys.platform.startswith('linux'):
+            canvas.event_generate('<Button-5>')
+            self.root.update()
+            self.assertGreater(canvas.yview()[0], 0)
+            canvas.event_generate('<Button-4>')
+            self.root.update()
+            self.assertEqual(canvas.yview()[0], 0)
+        else:
+            self.app.scroll_areas['form'].wheel(SimpleNamespace(widget=canvas, num=5, delta=0))
+            self.root.update()
+            self.assertGreater(canvas.yview()[0], 0)
+        self.assert_start_visible()
 
     def test_content_that_fits_needs_no_scrollbar(self):
         with unittest.mock.patch.object(self.root, 'winfo_screenheight', return_value=2000):

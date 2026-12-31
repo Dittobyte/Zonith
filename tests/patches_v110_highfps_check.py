@@ -104,6 +104,7 @@ static void rt_log(const char *s, ...) { (void)s; }
     frame_pre = '''static _Atomic uint64_t *step_word;
 static _Atomic uint32_t *step_interval;
 static double step_now;
+static int hold_set = -2, hold_want;
 #define STEP_FIRST_S (1.0/60.0)
 static void frame_limit_live(void) {}
 '''
